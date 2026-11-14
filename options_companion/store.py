@@ -9,13 +9,22 @@ Mirrors the ``alert_ranker.storage.ScanStorage`` conventions (``with self._conne
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from risk.options_risk_engine import OptionsDailyState
+
+logger = logging.getLogger(__name__)
+
+# Python's sqlite3 timeout is in seconds. SQLite's busy_timeout is milliseconds.
+# Keep these in lockstep with alert_ranker.storage.ScanStorage (#1255).
+_CONNECT_TIMEOUT_SECONDS = 30.0
+_BUSY_TIMEOUT_MS = 30_000
 
 # Statuses that count as a "real" (formed + opened) companion trade for the
 # per-underlying daily/open limits. REJECTED rows are audit-only and never counted.
@@ -228,10 +237,41 @@ class OptionsCompanionStore:
             ).fetchall()
         return [_row_from(r) for r in rows]
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path)
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        """Yield one transaction-scoped connection and always close it.
+
+        Matches ``ScanStorage._connect`` (#1255): apply WAL and busy_timeout
+        before the transaction, then close the descriptor in ``finally``.
+        ``sqlite3.Connection``'s own context manager does not close the file.
+        WAL creates ``<db>-wal`` and ``<db>-shm`` beside the database file.
+        Those siblings must stay next to the data file, outside any release
+        tree and outside the release integrity manifest.
+        """
+        conn = sqlite3.connect(self.path, timeout=_CONNECT_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            self._apply_pragmas(conn)
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _apply_pragmas(conn: sqlite3.Connection) -> None:
+        conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+        # journal_mode persists on the database file. It must run outside an
+        # open transaction, which is why this happens before ``with conn``.
+        mode_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        mode = str(mode_row[0] if mode_row else "").lower()
+        if mode != "wal":
+            logger.error(
+                "SQLite journal_mode stayed %r after PRAGMA journal_mode=WAL; "
+                "lock collisions can still abort companion writes",
+                mode or "unknown",
+            )
+        # NORMAL is the usual WAL durability setting for this observer DB.
+        conn.execute("PRAGMA synchronous=NORMAL")
 
 
 def _row_from(r: sqlite3.Row) -> CompanionRow:
