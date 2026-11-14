@@ -7,12 +7,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
+
+# Keep these in lockstep with alert_ranker.storage.ScanStorage (#1255).
+_CONNECT_TIMEOUT_SECONDS = 30.0
+_BUSY_TIMEOUT_MS = 30_000
 
 DEFAULT_SOURCE = "signa"
 DEFAULT_TIMEFRAME = "unspecified"
@@ -306,13 +313,30 @@ class SignaSnapshotStore:
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=_CONNECT_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
         try:
+            self._apply_pragmas(conn)
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    @staticmethod
+    def _apply_pragmas(conn: sqlite3.Connection) -> None:
+        conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+        # journal_mode persists on the database file. It must run outside an
+        # open transaction, which is why this happens before ``with conn``.
+        mode_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        mode = str(mode_row[0] if mode_row else "").lower()
+        if mode != "wal":
+            logger.error(
+                "SQLite journal_mode stayed %r after PRAGMA journal_mode=WAL; "
+                "lock collisions can still abort signa snapshot writes",
+                mode or "unknown",
+            )
+        # NORMAL is the usual WAL durability setting for this observer DB.
+        conn.execute("PRAGMA synchronous=NORMAL")
 
 
 def normalize_source(value: str | None) -> str:

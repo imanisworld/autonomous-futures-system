@@ -9,12 +9,19 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
+
+logger = logging.getLogger(__name__)
+
+# Keep these in lockstep with alert_ranker.storage.ScanStorage (#1255).
+_CONNECT_TIMEOUT_SECONDS = 30.0
+_BUSY_TIMEOUT_MS = 30_000
 
 SHARED_PROXY_SYMBOLS = {"SPY", "QQQ", "IWM", "DIA", "VIX", "SVXY", "UVXY", "TLT", "GLD", "USO", "XLE"}
 EXPECTED_TICKER_SOURCES = ("scan", "action_card", "enhanced_signal", "options_flow", "dark_pool")
@@ -386,13 +393,30 @@ class SignaContextStore:
         (2026-09-21 07:55Z, 3.5h after release) and every scan failed with
         ``unable to open database file`` for the rest of the session.
         """
-        conn = sqlite3.connect(self.path)
+        conn = sqlite3.connect(self.path, timeout=_CONNECT_TIMEOUT_SECONDS)
         conn.row_factory = sqlite3.Row
         try:
+            self._apply_pragmas(conn)
             with conn:
                 yield conn
         finally:
             conn.close()
+
+    @staticmethod
+    def _apply_pragmas(conn: sqlite3.Connection) -> None:
+        conn.execute(f"PRAGMA busy_timeout={_BUSY_TIMEOUT_MS}")
+        # journal_mode persists on the database file. It must run outside an
+        # open transaction, which is why this happens before ``with conn``.
+        mode_row = conn.execute("PRAGMA journal_mode=WAL").fetchone()
+        mode = str(mode_row[0] if mode_row else "").lower()
+        if mode != "wal":
+            logger.error(
+                "SQLite journal_mode stayed %r after PRAGMA journal_mode=WAL; "
+                "lock collisions can still abort signa context writes",
+                mode or "unknown",
+            )
+        # NORMAL is the usual WAL durability setting for this observer DB.
+        conn.execute("PRAGMA synchronous=NORMAL")
 
 
 def _is_good_context(item: StoredSignaContext) -> bool:
