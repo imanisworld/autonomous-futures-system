@@ -315,6 +315,10 @@ class FakeAccount:
         self.submit_result = None
         self.close_price = None
         self.foreign_orders: set = set()
+        self.preflight_refusal = None  # e.g. "TRADOVATE_AUTH_FAILED"
+        self.close_result = None  # override close_at_market's answer
+        self.stop_result = None  # override place_protective_stop's answer
+        self.restored_stops: list = []
 
     def _id(self):
         self.next_id += 1
@@ -377,11 +381,24 @@ class FakeAdapter:
                 out[oid] = "dead"
         return out
 
+    def close_preflight(self, market):
+        return self.acct.preflight_refusal
+
     def close_at_market(self, *, market, direction, client_order_id):
+        if self.acct.close_result is not None:
+            return self.acct.close_result
         self.acct.closes.append((market, direction))
         self.acct.net[market] -= 1 if direction == "LONG" else -1
         oid = self.acct._id()
         return {"status": "filled", "order_id": oid, "fill_price": self.acct.close_price}
+
+    def place_protective_stop(self, *, market, direction, stop, client_order_id):
+        self.acct.restored_stops.append((market, direction, stop, client_order_id))
+        if self.acct.stop_result is not None:
+            return self.acct.stop_result
+        oid = self.acct._id()
+        self.acct.orders[oid] = {"status": "working"}
+        return {"status": "working", "order_id": oid}
 
     def account_state(self):
         working = {oid for oid, o in self.acct.orders.items()
@@ -579,6 +596,87 @@ def test_eod_cancels_resting_and_closes_only_own_positions(rig):
     reasons = {e.get("exit_reason") or e.get("reason") for e in _events(rig)
                if e["event"] in {"OUTCOME", "NO_FILL"}}
     assert reasons == {"EOD_CLOSE", "EOD_UNFILLED"}
+
+
+def _filled_lane_long(rig):
+    _bar(rig, 12, 0, [_s22()])
+    row = next(iter(_state(rig)["orders"].values()))
+    rig.acct.fill_entry(row["order_ids"]["entry"], 20_000.25)
+    return row
+
+
+def _row(rig):
+    return next(iter(_state(rig)["orders"].values()))
+
+
+def test_eod_close_that_cannot_be_sent_keeps_the_bracket_and_retries(rig):
+    row = _filled_lane_long(rig)
+    ids = row["order_ids"]
+    rig.acct.preflight_refusal = "TRADOVATE_AUTH_FAILED"
+    _bar(rig, 15, 40, tf=5)
+    # Nothing was cancelled: the stop and target are still working.
+    assert _row(rig)["status"] == lane.OPEN
+    assert rig.acct.cancels == [] and rig.acct.closes == []
+    assert rig.acct.orders[ids["stop"]]["status"] == "working"
+    assert rig.acct.orders[ids["target"]]["status"] == "working"
+    assert "CLOSE_DEFERRED" in [e["event"] for e in _events(rig)]
+    _bar(rig, 15, 45, tf=5)
+    assert sum("not closed yet" in a for a in rig.alerts) == 1  # one alert per trade
+    rig.acct.preflight_refusal = None
+    rig.acct.close_price = 20_010.0
+    _bar(rig, 15, 50, tf=5)
+    assert _row(rig)["status"] == lane.CLOSED and _row(rig)["exit_reason"] == "EOD_CLOSE"
+    assert rig.acct.net["MNQ"] == 0
+
+
+def test_refused_close_puts_the_stop_back_then_closes_next_bar(rig):
+    row = _filled_lane_long(rig)
+    old = dict(row["order_ids"])
+    rig.acct.close_result = {"status": "refused", "reason": "rejected:risk"}
+    _bar(rig, 15, 40, tf=5)
+    after = _row(rig)
+    assert after["status"] == lane.OPEN
+    new_stop = after["order_ids"]["stop"]
+    assert new_stop not in (old["stop"], old["target"]) and after["order_ids"]["target"] is None
+    assert rig.acct.restored_stops == [("MNQ", "LONG", 19_950.0, row["client_order_id"] + "-rs1")]
+    assert rig.acct.orders[new_stop]["status"] == "working"
+    assert "CLOSE_REFUSED_STOP_RESTORED" in [e["event"] for e in _events(rig)]
+    assert any("put the trade's stop back at 19950.0" in a for a in rig.alerts)
+    # The restored stop is the lane's own: the account is still explained.
+    net, working = FakeAdapter(rig.acct).account_state()
+    assert runtime.account_explained(net, working, own=runtime._own_snapshot(_state(rig)),
+                                     four_hr_net={}, four_hr_ids=set())[0] is True
+    rig.acct.close_result = None
+    rig.acct.close_price = 20_010.0
+    _bar(rig, 15, 45, tf=5)
+    assert _row(rig)["status"] == lane.CLOSED
+    assert rig.acct.cancels[-1] == new_stop and rig.acct.net["MNQ"] == 0
+
+
+def test_refused_close_with_stop_not_restored_needs_a_manual_check(rig):
+    _filled_lane_long(rig)
+    rig.acct.close_result = {"status": "refused", "reason": "rejected:risk"}
+    rig.acct.stop_result = {"status": "refused", "reason": "rejected:price"}
+    _bar(rig, 15, 40, tf=5)
+    after = _row(rig)
+    assert after["status"] == lane.RECONCILE_REQUIRED
+    assert "stop_not_restored" in after["reconcile_reason"]
+    assert any("manual check" in a for a in rig.alerts)
+
+
+def test_lane_waits_for_four_hr_lock_at_most_once_per_bar(rig, monkeypatch):
+    calls = []
+
+    def busy(base):
+        calls.append(base)
+        raise runtime.LockBusy("held")
+
+    monkeypatch.setattr(runtime, "_four_hr_lock", busy)
+    _bar(rig, 12, 0, [_s22(), _s22(entry=20_001.25), _s22(entry=20_002.25),
+                      _s22(entry=20_003.25)])
+    assert len(calls) == 1 and rig.acct.submits == []
+    skips = [e for e in _events(rig) if e["event"] == "SKIP"]
+    assert [e["skip_reason"] for e in skips] == ["four_hr_lock_busy"] * 4
 
 
 def test_ambiguous_submit_blocks_further_lane_entries(rig):
@@ -819,6 +917,21 @@ def test_unconfirmed_close_blocks_four_hr_and_asks_for_a_manual_check(rig, no_sl
     assert _gate(rig, "SHORT") == (False, "two_setup_submission_unresolved")
 
 
+def test_step_aside_that_cannot_send_its_close_keeps_the_stop_and_blocks_four_hr(rig, no_sleep):
+    row = _lane_mnq(rig)
+    rig.acct.preflight_refusal = "CONTRACT_IDENTITY_UNRESOLVED"
+    assert _gate(rig, "SHORT") == (False, "two_setup_yield_unconfirmed")
+    after = _row(rig)
+    assert after["status"] == lane.OPEN and rig.acct.cancels == []
+    assert rig.acct.orders[row["order_ids"]["stop"]]["status"] == "working"
+    assert any("its stop is still working" in a for a in rig.alerts)
+    # Not a manual-check state: the next 4HR attempt steps aside normally.
+    rig.acct.preflight_refusal = None
+    rig.acct.close_price = 20_010.0
+    assert _gate(rig, "SHORT") == (True, "broker_account_explained_after_two_setup_yield")
+    assert _row(rig)["status"] == lane.CLOSED
+
+
 def test_account_not_flat_after_step_aside_still_blocks_four_hr(rig, no_sleep):
     _lane_mnq(rig)
     rig.acct.close_price = 20_010.0
@@ -1050,6 +1163,100 @@ def test_real_adapter_refuses_without_hard_cap_and_live(monkeypatch, tmp_path):
     assert res == {"result": "REFUSED", "reason": "MAX_CONTRACTS_HARD_CAP"} and posts == []
     with pytest.raises(ValueError):
         runtime.TradovateLaneAdapter(TradovateBroker(config=TradovateConfig(env="live")))
+
+
+def test_real_adapter_close_is_one_lot_market_on_the_pinned_account(monkeypatch, tmp_path):
+    posts: list = []
+    broker = _real_broker(monkeypatch, tmp_path, posts)
+    monkeypatch.setattr(broker, "_entry_fill_price", lambda oid, market: 20_010.0)
+    adapter = runtime.TradovateLaneAdapter(broker)
+    assert adapter.close_preflight("MNQ") is None
+    res = adapter.close_at_market(market="MNQ", direction="LONG", client_order_id="t2-a-x")
+    assert res == {"status": "filled", "order_id": 1001, "fill_price": 20_010.0}
+    path, body = posts[0]
+    assert path == "/order/placeorder"
+    assert (body["action"], body["orderQty"], body["orderType"]) == ("Sell", 1, "Market")
+    assert body["accountId"] == 555
+
+
+@pytest.mark.parametrize("breakage, reason", [
+    ("account_block", "ACCOUNT_MISMATCH"),
+    ("account_unresolved", "ACCOUNT_UNRESOLVED"),
+    ("not_ready", "BROKER_NOT_READY"),
+    ("auth", "TRADOVATE_AUTH_FAILED"),
+])
+def test_real_adapter_exit_orders_take_the_entry_account_checks(monkeypatch, tmp_path, breakage,
+                                                               reason):
+    posts: list = []
+    broker = _real_broker(monkeypatch, tmp_path, posts)
+    if breakage == "account_block":
+        monkeypatch.setattr(broker, "_verify_account_for_order", lambda: "ACCOUNT_MISMATCH")
+    elif breakage == "account_unresolved":
+        broker._account_id = None
+    elif breakage == "not_ready":
+        monkeypatch.setattr("execution.tradovate_supervisor.tradovate_order_ready",
+                            lambda *a, **k: False)
+    else:
+        monkeypatch.setattr(broker, "_authenticate", lambda: False)
+    adapter = runtime.TradovateLaneAdapter(broker)
+    assert adapter.close_preflight("MNQ") == reason
+    assert adapter.close_at_market(market="MNQ", direction="LONG", client_order_id="c") == {
+        "status": "refused", "reason": reason}
+    assert adapter.place_protective_stop(market="MNQ", direction="LONG", stop=19_950.0,
+                                         client_order_id="c-rs1") == {
+        "status": "refused", "reason": reason}
+    assert posts == []
+
+
+def test_real_adapter_close_rejection_is_refused_and_no_fill_is_unknown(monkeypatch, tmp_path):
+    posts: list = []
+    broker = _real_broker(monkeypatch, tmp_path, posts)
+    adapter = runtime.TradovateLaneAdapter(broker)
+    monkeypatch.setattr(broker, "_post", lambda p, b, **k: {"failureReason": "RiskCheck",
+                                                            "failureText": "no"})
+    assert adapter.close_at_market(market="MNQ", direction="SHORT",
+                                   client_order_id="c")["status"] == "refused"
+    monkeypatch.setattr(broker, "_post", lambda p, b, **k: {"orderId": 77})
+    monkeypatch.setattr(broker, "_entry_fill_price", lambda oid, market: None)
+    assert adapter.close_at_market(market="MNQ", direction="SHORT", client_order_id="c") == {
+        "status": "unknown", "reason": "close_fill_unconfirmed", "order_id": 77}
+
+    def boom(p, b, **k):
+        raise TimeoutError("x")
+
+    monkeypatch.setattr(broker, "_post", boom)
+    assert adapter.close_at_market(market="MNQ", direction="SHORT",
+                                   client_order_id="c")["status"] == "unknown"
+
+
+def test_real_adapter_restored_stop_is_gtc_and_confirmed_working(monkeypatch, tmp_path):
+    posts: list = []
+    broker = _real_broker(monkeypatch, tmp_path, posts)
+    adapter = runtime.TradovateLaneAdapter(broker)
+    monkeypatch.setattr(broker, "_get", lambda path: {"ordStatus": "Working"})
+    res = adapter.place_protective_stop(market="MNQ", direction="SHORT", stop=20_050.0,
+                                        client_order_id="t2-a-rs1")
+    assert res == {"status": "working", "order_id": 1001}
+    path, body = posts[0]
+    assert path == "/order/placeorder"
+    assert (body["action"], body["orderQty"], body["orderType"]) == ("Buy", 1, "Stop")
+    assert (body["stopPrice"], body["timeInForce"], body["accountId"]) == (20_050.0, "GTC", 555)
+    monkeypatch.setattr(broker, "_get", lambda path: {"ordStatus": "Rejected"})
+    assert adapter.place_protective_stop(market="MNQ", direction="SHORT", stop=20_050.0,
+                                         client_order_id="t2-a-rs2")["status"] == "unknown"
+
+
+def test_real_adapter_cancel_confirmed_reports_each_id(monkeypatch, tmp_path):
+    broker = _real_broker(monkeypatch, tmp_path, [])
+    cancelled: list = []
+    monkeypatch.setattr(broker, "_cancel_oso", lambda *ids: cancelled.extend(ids))
+    monkeypatch.setattr(broker, "_cancel_confirmed", lambda oid: oid == 1)
+    statuses = {2: "Filled", 3: "Working"}
+    monkeypatch.setattr(broker, "_get",
+                        lambda path: {"ordStatus": statuses.get(int(path.split("=")[1]), "")})
+    out = runtime.TradovateLaneAdapter(broker).cancel_confirmed(1, None, 2, 3)
+    assert cancelled == [1, 2, 3]
+    assert out == {1: "dead", 2: "filled", 3: "unconfirmed"}
 
 
 def test_lane_store_is_separate_from_shared_store(monkeypatch, tmp_path):

@@ -247,21 +247,47 @@ class TradovateLaneAdapter:
                 out[oid] = "unconfirmed"
         return out
 
-    def close_at_market(self, *, market: str, direction: str, client_order_id: str) -> dict:
-        """One-lot offsetting market order for ONE lane position."""
+    def _exit_preflight(self, market: str) -> tuple[Optional[str], Optional[str]]:
+        """(refusal reason or None, symbol): the entry path's broker-ready,
+        login, account-pin and contract checks, for exit-side orders."""
         from execution.tradovate_broker import _front_month_symbol
+        from execution.tradovate_supervisor import tradovate_order_ready
 
         b = self.broker
+        if not tradovate_order_ready():
+            return "BROKER_NOT_READY", None
         if not b._authenticate():
-            return {"status": "refused", "reason": "TRADOVATE_AUTH_FAILED"}
+            return "TRADOVATE_AUTH_FAILED", None
+        account_block = b._verify_account_for_order()
+        if account_block:
+            return str(account_block), None
+        if b._account_id is None:
+            return "ACCOUNT_UNRESOLVED", None
         try:
             b._find_contract_id(market)
         except Exception:  # noqa: BLE001
-            return {"status": "refused", "reason": "CONTRACT_RESOLUTION_FAILED"}
+            return "CONTRACT_RESOLUTION_FAILED", None
         symbol = b._contract_symbol_cache.get(market)
         desired = _front_month_symbol(market, b._trading_date())
         if not symbol or desired is None or str(symbol).upper() != desired:
-            return {"status": "refused", "reason": "CONTRACT_IDENTITY_UNRESOLVED"}
+            return "CONTRACT_IDENTITY_UNRESOLVED", None
+        return None, symbol
+
+    def close_preflight(self, market: str) -> Optional[str]:
+        """Refusal reason, or None when a close could be sent right now. Run
+        BEFORE the protective children are cancelled."""
+        return self._exit_preflight(market)[0]
+
+    def close_at_market(self, *, market: str, direction: str, client_order_id: str) -> dict:
+        """One-lot offsetting market order for ONE lane position.
+
+        'refused' means nothing reached the book (a pre-send refusal or a
+        broker business rejection); 'unknown' means it may have.
+        """
+        b = self.broker
+        refusal, symbol = self._exit_preflight(market)
+        if refusal:
+            return {"status": "refused", "reason": refusal}
         body = {
             "accountSpec": b.config.username,
             "accountId": b._account_id,
@@ -288,6 +314,43 @@ class TradovateLaneAdapter:
         if price is None:
             return {"status": "unknown", "reason": "close_fill_unconfirmed", "order_id": order_id}
         return {"status": "filled", "order_id": order_id, "fill_price": float(price)}
+
+    def place_protective_stop(self, *, market: str, direction: str, stop: float,
+                              client_order_id: str) -> dict:
+        """Re-place a 1-lot GTC stop for ONE lane position whose close was
+        refused after its bracket children were cancelled."""
+        b = self.broker
+        refusal, symbol = self._exit_preflight(market)
+        if refusal:
+            return {"status": "refused", "reason": refusal}
+        body = {
+            "accountSpec": b.config.username,
+            "accountId": b._account_id,
+            "action": "Sell" if direction == "LONG" else "Buy",
+            "symbol": symbol,
+            "orderQty": lane.CONTRACTS_PER_ORDER,
+            "orderType": "Stop",
+            "stopPrice": stop,
+            "timeInForce": "GTC",
+            "isAutomated": True,
+            "clOrdId": client_order_id[:64],
+        }
+        try:
+            result = b._post("/order/placeorder", body)
+        except Exception as exc:  # noqa: BLE001
+            return {"status": "unknown", "reason": f"transport:{type(exc).__name__}"}
+        if not isinstance(result, dict):
+            return {"status": "unknown", "reason": "malformed_ack"}
+        failure = b._business_failure(result)
+        if failure:
+            return {"status": "refused", "reason": f"rejected:{str(failure)[:120]}"}
+        order_id = result.get("orderId")
+        if not order_id:
+            return {"status": "unknown", "reason": "no_order_id"}
+        if self.order_status(order_id) != "working":
+            return {"status": "unknown", "reason": "stop_not_confirmed_working",
+                    "order_id": order_id}
+        return {"status": "working", "order_id": order_id}
 
     def account_state(self) -> tuple[dict[str, int], set]:
         """(signed net qty per root, working order ids). Raises when unreadable."""
@@ -594,12 +657,46 @@ def _mark_reconcile(cfg, base, state, settings, key, row, why: str) -> dict[str,
     return event
 
 
+def _close_event(cfg, base, state, settings, key, row, event_name: str, *, close_reason: str,
+                 detail: str, what: str, did: str) -> dict[str, Any]:
+    """Journal a close that did not happen while the trade keeps a working stop.
+    The row stays OPEN and is retried on the next bar; one alert per row."""
+    event = _base_row(settings, event_name, candidate_key=key, market=row["market"],
+                      strategy=row["strategy"], close_reason=close_reason, detail=detail,
+                      order_ids=row.get("order_ids"))
+    _append_event(base, state["trading_date"], event)
+    flag = f"alerted_{event_name.lower()}"
+    if not row.get(flag):
+        row[flag] = True
+        side = "Buy" if str(row.get("direction")).upper() == "LONG" else "Sell"
+        _alert(
+            cfg,
+            "⚠️ Demo two-setup trade not closed yet\n"
+            f"Trade: {side} 1 {row.get('market')} ({row.get('setup')}) at {row.get('entry')}\n"
+            f"What happened: {what}\n"
+            f"What the bot did: {did}; it tries the close again on the next bar\n"
+            "What to do: nothing yet; check the Tradovate demo account if this is still open "
+            "after the close\n"
+            f"-# details: TWO_SETUP_DEMO_{event_name} {close_reason} {detail}",
+        )
+    return event
+
+
 def _close_open_position(cfg, base, state, settings, four_hr, adapter, key, row, *, reason: str,
                          valid: bool) -> Optional[dict[str, Any]]:
     ids = row.get("order_ids") or {}
-    cancelled = adapter.cancel_confirmed(ids.get("target"), ids.get("stop"))
+    # Prove a close could be sent BEFORE removing protection: a refusal here
+    # leaves the bracket working and the close is retried on the next bar.
+    refusal = adapter.close_preflight(row["market"])
+    if refusal:
+        return _close_event(
+            cfg, base, state, settings, key, row, "CLOSE_DEFERRED", close_reason=reason,
+            detail=str(refusal), what="the bot could not send the close order to Tradovate",
+            did="left the trade's stop and target in place")
+    children = [ids.get(role) for role in ("target", "stop") if ids.get(role) is not None]
+    cancelled = adapter.cancel_confirmed(*children)
     for role in ("target", "stop"):
-        if cancelled.get(ids.get(role)) == "filled":
+        if ids.get(role) is not None and cancelled.get(ids.get(role)) == "filled":
             price = adapter.fill_price(ids.get(role), row["market"])
             if price is None:
                 return _mark_reconcile(cfg, base, state, settings, key, row,
@@ -607,13 +704,37 @@ def _close_open_position(cfg, base, state, settings, four_hr, adapter, key, row,
             return _record_outcome(base, state, settings, four_hr, key, row, price,
                                    "TARGET_HIT" if role == "target" else "STOP_HIT",
                                    valid=True, adapter=adapter)
-    if any(v != "dead" for v in cancelled.values()) or len(cancelled) != 2:
+    if (ids.get("stop") is None or len(cancelled) != len(children)
+            or any(v != "dead" for v in cancelled.values())):
         return _mark_reconcile(cfg, base, state, settings, key, row,
                                f"{reason.lower()}_child_cancel_unconfirmed")
-    closed = adapter.close_at_market(market=row["market"], direction=row["direction"],
-                                     client_order_id=row["client_order_id"] + "-x")
+    attempt = int(row.get("close_attempts") or 0) + 1
+    row["close_attempts"] = attempt
+    closed = adapter.close_at_market(
+        market=row["market"], direction=row["direction"],
+        client_order_id=row["client_order_id"] + ("-x" if attempt == 1 else f"-x{attempt}"))
     if closed.get("order_id") is not None:
         row.setdefault("order_ids", {})["close"] = closed["order_id"]
+    if closed.get("status") == "refused":
+        # Nothing reached the book, so the position is still open and now
+        # unprotected: put a stop back at the original level.
+        restored = adapter.place_protective_stop(
+            market=row["market"], direction=row["direction"], stop=float(row["stop"]),
+            client_order_id=row["client_order_id"] + f"-rs{attempt}")
+        if restored.get("order_id") is not None:
+            row.setdefault("replaced_order_ids", []).append(
+                {"target": ids.get("target"), "stop": ids.get("stop")})
+            row["order_ids"] = {**ids, "target": None, "stop": restored["order_id"]}
+        if restored.get("status") == "working":
+            return _close_event(
+                cfg, base, state, settings, key, row, "CLOSE_REFUSED_STOP_RESTORED",
+                close_reason=reason, detail=str(closed.get("reason")),
+                what="Tradovate refused the close order",
+                did=f"put the trade's stop back at {row['stop']} (the profit target is not "
+                    "re-placed)")
+        return _mark_reconcile(cfg, base, state, settings, key, row,
+                               f"{reason.lower()}_close_{closed.get('reason')}"
+                               f"_stop_not_restored_{restored.get('reason')}")
     if closed.get("status") != "filled":
         return _mark_reconcile(cfg, base, state, settings, key, row,
                                f"{reason.lower()}_close_{closed.get('reason')}")
@@ -700,8 +821,10 @@ def _manage(cfg, base, state, settings, four_hr, adapter, decision_time) -> list
                                                    key, row, reason="EOD_CLOSE", valid=True))
                 continue
             if stop_state == "dead":
-                _alert_manual_check(cfg, row, "the stop order for an open demo trade is no longer working; "
-                                    "the bot is closing that one trade at market")
+                if not row.get("alerted_protection_lost"):
+                    row["alerted_protection_lost"] = True
+                    _alert_manual_check(cfg, row, "the stop order for an open demo trade is no "
+                                        "longer working; the bot is closing that one trade at market")
                 events.append(_close_open_position(cfg, base, state, settings, four_hr, adapter,
                                                    key, row, reason="PROTECTION_LOST", valid=False))
     return events
@@ -725,6 +848,7 @@ def _admit(cfg, base, state, settings, adapter_factory, *, market, candidates, b
     from adaptive.execution_gate import order_placement_allowed
 
     events: list[dict[str, Any]] = []
+    four_hr_busy = False  # one timed wait per bar: never stack them while 4HR waits on us
     for cand in candidates:
         if not isinstance(cand, dict) or cand.get("strategy") not in lane.SETUPS:
             continue
@@ -782,6 +906,11 @@ def _admit(cfg, base, state, settings, adapter_factory, *, market, candidates, b
                                 {**geometry, "gate": why}))
             continue
 
+        if four_hr_busy:
+            # Already timed out on 4HR's lock this bar: skip at once.
+            events.append(_skip(base, state, settings, key, cand, market,
+                                "four_hr_lock_busy", geometry))
+            continue
         adapter = adapter_factory()
         cid = client_order_id(key)
         order_type = entry_order_type(direction, entry, float(bar_close))
@@ -791,6 +920,7 @@ def _admit(cfg, base, state, settings, adapter_factory, *, market, candidates, b
             except LockBusy:
                 # 4HR is mid-entry (possibly waiting for this lane to step
                 # aside): 4HR has priority, so this signal is not placed.
+                four_hr_busy = True
                 events.append(_skip(base, state, settings, key, cand, market,
                                     "four_hr_lock_busy", geometry))
                 continue
@@ -1140,7 +1270,8 @@ def _yield_mnq_to_four_hr(base: Path, want_long: bool, *, cfg, lane_broker_facto
         lines = []
         for row in stepped:
             side = "Buy" if str(row["direction"]).upper() == "LONG" else "Sell"
-            done = {lane.CLOSED: "closed", lane.CANCELLED: "cancelled before it filled"}.get(
+            done = {lane.CLOSED: "closed", lane.CANCELLED: "cancelled before it filled",
+                    lane.OPEN: "NOT closed yet — its stop is still working; retried next time"}.get(
                 row["status"], "NOT confirmed — needs a manual check")
             lines.append(f"{side} 1 MNQ ({row['setup']}): {done}")
         _alert(cfg, "ℹ️ Demo two-setup MNQ trade stepped aside for 4HR\n"
