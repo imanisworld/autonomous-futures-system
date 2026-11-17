@@ -909,6 +909,58 @@ def test_eod_script_runs_lane_before_four_hr(monkeypatch):
     assert order == ["two_setup", "4hr"]
 
 
+def _runner_alert(ts):
+    from webhook.payload import AlertPayload
+
+    return AlertPayload(
+        ticker="MNQ1!", timestamp=ts, timeframe="15",
+        open=24010.0, high=24060.0, low=24005.0, close=24050.0,
+        volume=4200, avg_volume=3800, vwap=23995.0,
+        orb_high=23998.0, orb_low=23962.0, orb_status="above",
+        market_condition="RANGE_BOUND", trend_direction="UP", trend_strength="MODERATE",
+        previous_day_high=24020.0, previous_day_low=23940.0, previous_day_close=23975.0,
+    )
+
+
+def test_runner_hook_is_inert_when_lane_disabled(config, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from webhook.runner import process_alert
+
+    monkeypatch.delenv(lane.ENABLED_ENV, raising=False)
+    cfg = replace(config, paper_mode=True, allowed_sessions=["asian", "london", "new_york"],
+                  disabled_sessions=[])
+    result = process_alert(_runner_alert("2026-11-17T17:00:00+00:00"), config=cfg,
+                           log_dir=str(tmp_path), for_date=None)
+    assert "two_setup_demo_lane" not in result
+    assert not lane.lane_dir(tmp_path).exists()
+
+
+def test_runner_hook_passes_the_15m_bar_and_candidates(config, tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from webhook.runner import process_alert
+
+    calls = []
+
+    def fake(**kw):
+        calls.append(kw)
+        return {"events": [], "settings": {"active": False}}
+
+    monkeypatch.setattr(runtime, "process_bar", fake)
+    cfg = replace(config, paper_mode=True, allowed_sessions=["asian", "london", "new_york"],
+                  disabled_sessions=[])
+    result = process_alert(_runner_alert("2026-11-17T17:00:00+00:00"), config=cfg,
+                           log_dir=str(tmp_path), for_date=None)
+    assert len(calls) == 1, result
+    call = calls[0]
+    assert call["instrument"] == "MNQ" and call["timeframe_minutes"] == 15
+    assert call["bar_close"] == 24050.0
+    assert lane.trading_day(datetime.fromisoformat(call["bar_ts"])) == DAY
+    assert isinstance(call["shadow_candidates"], list)
+    assert result["two_setup_demo_lane"] == {"events": [], "active": False}
+
+
 def test_eod_fallback_closes_lane_after_close(rig):
     _bar(rig, 12, 0, [_s22()])
     out = runtime.run_eod(cfg=rig.cfg, log_dir=rig.base, now=_utc(16, 2),
