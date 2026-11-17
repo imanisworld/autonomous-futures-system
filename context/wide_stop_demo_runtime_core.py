@@ -121,8 +121,42 @@ def _journal_block(
     return audit
 
 
-def _account_entry_gate(broker) -> tuple[bool, str]:
-    """Conservatively require the visible Tradovate account to be flat/clean."""
+#: Must equal ``context.wide_stop_demo_runtime.DEMO_LOG_SUBDIR`` (test-pinned;
+#: not imported here because that module imports this one).
+_ISOLATED_DEMO_SUBDIR = "tradovate_demo_evidence"
+
+
+def _two_setup_base(log_dir) -> Optional[Path]:
+    """Base log dir of the two-setup demo lane, or None outside the isolated
+    production layout (unit tests calling the core directly keep the
+    original single-owner behaviour)."""
+    if log_dir is None:
+        return None
+    path = Path(log_dir)
+    return path.parent if path.name == _ISOLATED_DEMO_SUBDIR else None
+
+
+def _two_setup_state_exists(log_dir) -> Optional[Path]:
+    base = _two_setup_base(log_dir)
+    if base is None:
+        return None
+    from context import two_setup_demo_lane as two_setup
+
+    return base if two_setup.state_path(base).exists() else None
+
+
+def _account_entry_gate(broker, log_dir=None, direction=None) -> tuple[bool, str]:
+    """Conservatively require the visible Tradovate account to be flat/clean.
+
+    Only when the two-setup demo lane has state on this box is the account
+    allowed to carry that lane's own orders/positions (exact ids and net qty);
+    anything else still blocks. Without that state this is the original gate.
+    """
+    two_setup_base = _two_setup_state_exists(log_dir)
+    if two_setup_base is not None:
+        from context.two_setup_demo_runtime import four_hr_entry_gate
+
+        return four_hr_entry_gate(broker, two_setup_base, str(direction or ""))
     try:
         positions = _list_positions(broker)
         orders = _list_orders(broker)
@@ -449,7 +483,22 @@ def _resolve_position(
     if getattr(broker, "is_live", True):
         raise ValueError("wide-stop demo resolver refuses a live broker")
     _restore_broker(position, broker)
-    fill = broker.resolve_position()
+    two_setup_base = _two_setup_state_exists(log_dir)
+    if two_setup_base is not None:
+        from context.two_setup_demo_runtime import (
+            four_hr_should_resolve_by_ids,
+            resolve_four_hr_by_child_ids,
+        )
+
+        use_ids = four_hr_should_resolve_by_ids(two_setup_base)
+    else:
+        use_ids = False
+    if use_ids:
+        # Two-setup lane shares MNQ on this account: "contract flat" no longer
+        # means "4HR closed", and its fills could be price-matched as ours.
+        fill = resolve_four_hr_by_child_ids(broker, position)
+    else:
+        fill = broker.resolve_position()
     current_ts = _parse_dt(str(payload.timestamp))
     fallback = False
     if fill is None and current_ts is not None and (
@@ -899,7 +948,9 @@ def process_demo_five_min_bar(
             broker = factory()
             if getattr(broker, "is_live", True):
                 raise ValueError("wide-stop demo route refuses a live broker")
-            account_ok, account_reason = _account_entry_gate(broker)
+            account_ok, account_reason = _account_entry_gate(
+                broker, log_dir=log_dir, direction=setup.direction
+            )
             if not account_ok:
                 audit = _journal_block(
                     cfg=cfg, ledger=ledger, strategy=strategy, candidate=candidate,

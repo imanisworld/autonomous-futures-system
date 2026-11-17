@@ -1247,6 +1247,38 @@ def process_alert(
         except Exception:  # noqa: BLE001 — evidence must never affect trading
             logger.warning("session_22c paper lane skipped", exc_info=True)
 
+    # Two-setup Tradovate DEMO lane (strat_22_continuation + ema_pullback_trend,
+    # MES/MNQ). Disabled by default: with no lane flag and no lane state file the
+    # call returns None before any file I/O. Consumes this 15M bar's already
+    # computed shadow candidates; never changes this result's decision, risk or
+    # broker path. Own state, own submission store, own evidence directory.
+    if (
+        not five_min_trigger
+        and not four_hr_five_min
+        and state.instrument in {"MES", "MNQ"}
+        and bar_timeframe_minutes == 15
+    ):
+        try:
+            from context import two_setup_demo_runtime as _two_setup
+
+            _two_setup_summary = _two_setup.process_bar(
+                cfg=cfg,
+                log_dir=log_dir,
+                instrument=state.instrument,
+                bar_ts=bar_ts,
+                bar_close=float(state.ohlc.close),
+                timeframe_minutes=15,
+                shadow_candidates=shadow_candidates,
+            )
+            if _two_setup_summary is not None:
+                result["two_setup_demo_lane"] = {
+                    "events": [e.get("event") for e in _two_setup_summary.get("events", [])],
+                    "active": _two_setup_summary.get("settings", {}).get("active"),
+                }
+        except Exception as exc:  # noqa: BLE001 — the lane must never affect trading
+            logger.warning("two-setup demo lane failed closed", exc_info=True)
+            _alert_two_setup_lane_failed(cfg, exc)
+
     # Shadow candidate resolution: causally resolve PRIOR bars' journaled
     # observe-only candidates (shadow_setups + range_signal lanes) against the
     # bars ingested since, appending SHADOW_OUTCOME evidence rows. Runs AFTER
@@ -3633,6 +3665,30 @@ def _send_journal_write_alert(cfg, reason: str, order=None) -> None:
         )
     except Exception as exc:  # pragma: no cover - notification must never affect trading
         logger.warning("Journal-write Discord alert failed: %s", exc)
+
+
+_two_setup_failure_alerted: set[str] = set()
+
+
+def _alert_two_setup_lane_failed(cfg, exc: BaseException) -> None:
+    """One alert per day when the two-setup demo lane raises. Never raises."""
+    try:
+        day = datetime.now(timezone.utc).date().isoformat()
+        if day in _two_setup_failure_alerted:
+            return
+        _two_setup_failure_alerted.add(day)
+        from notifications.discord_notifier import send_operational_alert
+
+        send_operational_alert(
+            cfg,
+            "🚨 Demo two-setup lane stopped — no new two-setup demo trades\n"
+            "What happened: the lane hit an error while handling a bar\n"
+            "What the bot did: skipped the lane for this bar; 4HR and other lanes are unchanged\n"
+            "What to do: check the Tradovate demo account for two-setup orders\n"
+            f"-# details: TWO_SETUP_DEMO_LANE_FAILED {type(exc).__name__}: {str(exc)[:200]}",
+        )
+    except Exception:  # pragma: no cover - notification must never affect trading
+        logger.warning("two-setup lane alert failed", exc_info=True)
 
 
 def _fill_needs_reconciliation(fill) -> bool:
