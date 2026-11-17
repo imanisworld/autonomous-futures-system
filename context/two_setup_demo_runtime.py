@@ -21,13 +21,20 @@ module adds only the broker envelope:
   a resting lane order (store state OPEN) never sits in the shared store that
   gates every other Tradovate entry.
 * A demo broker only; a live broker raises before any request.
+* 4HR priority on MNQ: when a 4HR entry is the other direction from a lane
+  MNQ order, the lane steps aside (``four_hr_entry_gate``) — cancels its
+  resting MNQ entries, closes its open MNQ positions by id — and those trades
+  are journaled ``YIELDED_TO_4HR`` with ``valid_outcome=False``. 4HR enters
+  only after the account is confirmed explained; otherwise 4HR is blocked.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
+import time as _time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
@@ -47,6 +54,22 @@ DAILY_METRICS_PREFIX = "daily_metrics_"
 _LIVE_ORDER_STATES = {"working", "pending", "pendingnew", "accepted", "suspended",
                       "pendingreplace", "pendingcancel"}
 _DEAD_ORDER_STATES = {"rejected", "canceled", "cancelled", "expired"}
+
+#: 4HR has priority on MNQ. When a 4HR entry is the other direction from an
+#: open/resting lane MNQ order, the lane steps aside: it cancels/closes its own
+#: MNQ orders by id and 4HR enters once the account is confirmed explained.
+YIELD_REASON = "YIELDED_TO_4HR"
+#: Lock ordering: the lane takes lane-lock -> 4HR-lock; the 4HR gate holds the
+#: 4HR lock and then takes the lane lock. Both are timed and the lane gives up
+#: first, so the two can never deadlock and 4HR wins a collision.
+LANE_WAITS_FOR_4HR_SECONDS = 15.0
+FOUR_HR_WAITS_FOR_LANE_SECONDS = 60.0
+LOCK_POLL_SECONDS = 0.05
+#: After stepping aside the broker's position list can lag the close fill.
+YIELD_ACCOUNT_CHECKS = 3
+YIELD_ACCOUNT_CHECK_PAUSE_SECONDS = 1.0
+_monotonic = _time.monotonic
+_sleep = _time.sleep
 
 
 # ─────────────────────────────── broker adapter ─────────────────────────────
@@ -427,11 +450,49 @@ def dedupe_key(market: str, cand: dict[str, Any]) -> str:
     ])
 
 
+class LockBusy(RuntimeError):
+    """A timed lock was not acquired before its deadline."""
+
+
+@contextlib.contextmanager
+def _timed_flock(path: Path, timeout_s: float, *, local_lock=None, create_parent: bool = True):
+    """Exclusive flock on ``path`` (plus an optional in-process lock), giving
+    up with LockBusy after ``timeout_s`` instead of waiting forever."""
+    import fcntl
+
+    deadline = _monotonic() + float(timeout_s)
+    if local_lock is not None and not local_lock.acquire(timeout=max(0.0, float(timeout_s))):
+        raise LockBusy(str(path))
+    try:
+        if create_parent:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a") as handle:
+            while True:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if _monotonic() >= deadline:
+                        raise LockBusy(str(path)) from None
+                    _sleep(LOCK_POLL_SECONDS)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        if local_lock is not None:
+            local_lock.release()
+
+
 def _four_hr_lock(base_log_dir: Path):
     """The 4HR demo collector's own lock, so a lane submission and a 4HR
-    entry never interleave their account checks on the shared account."""
-    import contextlib
+    entry never interleave their account checks on the shared account.
 
+    Same file and in-process lock as ``wide_stop_forward_collector._collector_lock``
+    but TIMED: the 4HR entry gate may hold this lock while it waits for the
+    lane lock (to make the lane step aside), so the lane must give up first —
+    the lane waits ``LANE_WAITS_FOR_4HR_SECONDS``, 4HR waits longer.
+    """
     from context import wide_stop_forward_collector as collector
     from context import wide_stop_ledger_paper as ledger
     from context.wide_stop_demo_runtime import isolated_log_dir
@@ -441,7 +502,8 @@ def _four_hr_lock(base_log_dir: Path):
         # 4HR demo has never run here: nothing to serialize with, and the
         # lane must not create files in the 4HR tree.
         return contextlib.nullcontext()
-    return collector._collector_lock(isolated)
+    path = isolated / collector.contract.JOURNAL_ROOT / ".forward_collector.lock"
+    return _timed_flock(path, LANE_WAITS_FOR_4HR_SECONDS, local_lock=collector._LOCAL_LOCK)
 
 
 def _lane_lock(base_log_dir: Path):
@@ -559,6 +621,29 @@ def _close_open_position(cfg, base, state, settings, four_hr, adapter, key, row,
                            reason, valid=valid, adapter=adapter)
 
 
+def _mark_filled(base, state, settings, four_hr, adapter, key, row) -> dict[str, Any]:
+    """RESTING -> OPEN once the lane's own entry order is filled."""
+    ids = row.get("order_ids") or {}
+    actual = adapter.fill_price(ids.get("entry"), row["market"])
+    row["status"] = lane.OPEN
+    row["actual_entry"] = actual
+    row["entry_fill_confirmed"] = actual is not None
+    basis = actual if actual is not None else row["entry"]
+    row["open_risk_usd"] = max(float(row["risk_usd"]),
+                               lane.stop_risk_usd(row["market"], basis, row["stop"]))
+    row["filled_at"] = datetime.now(timezone.utc).isoformat()
+    event = _base_row(
+        settings, "FILL", candidate_key=key, **{k: row.get(k) for k in (
+            "strategy", "setup", "market", "direction", "entry", "actual_entry", "stop",
+            "target", "risk_usd", "open_risk_usd", "entry_order_type", "order_ids")},
+        entry_slippage_ticks=(None if actual is None else lane.pnl_usd(
+            row["market"], row["direction"], actual, row["entry"])[0]),
+        **_metrics_fields(state, four_hr),
+    )
+    _append_event(base, state["trading_date"], event)
+    return event
+
+
 def _manage(cfg, base, state, settings, four_hr, adapter, decision_time) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
     eod = lane.at_or_after_eod(decision_time) or state.get("rollover_blocked")
@@ -594,24 +679,7 @@ def _manage(cfg, base, state, settings, four_hr, adapter, decision_time) -> list
                 continue
             if entry_state != "filled":
                 continue
-            actual = adapter.fill_price(ids.get("entry"), row["market"])
-            row["status"] = lane.OPEN
-            row["actual_entry"] = actual
-            row["entry_fill_confirmed"] = actual is not None
-            basis = actual if actual is not None else row["entry"]
-            row["open_risk_usd"] = max(float(row["risk_usd"]),
-                                       lane.stop_risk_usd(row["market"], basis, row["stop"]))
-            row["filled_at"] = datetime.now(timezone.utc).isoformat()
-            event = _base_row(
-                settings, "FILL", candidate_key=key, **{k: row.get(k) for k in (
-                    "strategy", "setup", "market", "direction", "entry", "actual_entry", "stop",
-                    "target", "risk_usd", "open_risk_usd", "entry_order_type", "order_ids")},
-                entry_slippage_ticks=(None if actual is None else lane.pnl_usd(
-                    row["market"], row["direction"], actual, row["entry"])[0]),
-                **_metrics_fields(state, four_hr),
-            )
-            _append_event(base, state["trading_date"], event)
-            events.append(event)
+            events.append(_mark_filled(base, state, settings, four_hr, adapter, key, row))
             status = lane.OPEN
         if status == lane.OPEN:
             target_state = adapter.order_status(ids.get("target"))
@@ -717,7 +785,15 @@ def _admit(cfg, base, state, settings, adapter_factory, *, market, candidates, b
         adapter = adapter_factory()
         cid = client_order_id(key)
         order_type = entry_order_type(direction, entry, float(bar_close))
-        with _four_hr_lock(base):
+        with contextlib.ExitStack() as held:
+            try:
+                held.enter_context(_four_hr_lock(base))
+            except LockBusy:
+                # 4HR is mid-entry (possibly waiting for this lane to step
+                # aside): 4HR has priority, so this signal is not placed.
+                events.append(_skip(base, state, settings, key, cand, market,
+                                    "four_hr_lock_busy", geometry))
+                continue
             # Re-read 4HR inside its lock: it may have moved since admission.
             try:
                 four_hr = lane.four_hr_exposures(base)
@@ -907,37 +983,173 @@ def run_eod(*, cfg, log_dir, now: Optional[datetime] = None,
 # ─────────────────────── 4HR coexistence (read-only) ────────────────────────
 
 
-def four_hr_entry_gate(broker, base_log_dir, direction: str) -> tuple[bool, str]:
+def four_hr_entry_gate(broker, base_log_dir, direction: str, *, cfg=None,
+                       lane_broker_factory: Optional[Callable[[], Any]] = None,
+                       env: Optional[dict] = None, allow_yield: bool = True) -> tuple[bool, str]:
     """Replacement for the 4HR flat-account gate while lane state exists.
 
-    Passes only when every position/working order on the account is this
-    lane's (by id and net quantity) and the lane holds nothing on MNQ in the
-    opposite direction (Tradovate would net the 4HR entry against it).
-    Unreadable anything -> fail closed.
+    4HR has priority. When the lane holds or rests MNQ in the OPPOSITE
+    direction (Tradovate nets by contract, so the two would offset), the lane
+    steps aside first: it cancels its resting MNQ entries and closes its open
+    MNQ positions by its own order ids (stop + target cancelled first, then one
+    1-lot market close each). Those trades are journaled ``YIELDED_TO_4HR`` with
+    ``valid_outcome=False``. 4HR then passes only when every position/working
+    order on the account is confirmed to be the lane's (by id and net qty).
+    Anything unconfirmed or unreadable -> 4HR is blocked this time (fail closed).
+    ``allow_yield=False`` (4HR would be refused by a later check anyway, e.g.
+    its daily slot is used) keeps the old block instead of closing lane trades
+    for nothing.
     """
+    base = Path(base_log_dir)
     try:
-        own = lane.ownership_snapshot(base_log_dir)
+        with _timed_flock(lane.lane_dir(base) / ".lane.lock", FOUR_HR_WAITS_FOR_LANE_SECONDS):
+            return _four_hr_entry_gate_locked(broker, base, direction, cfg=cfg,
+                                              lane_broker_factory=lane_broker_factory, env=env,
+                                              allow_yield=allow_yield)
+    except LockBusy:
+        return False, "two_setup_lane_busy"
+
+
+def _opposite_mnq(own: dict[str, Any], want_long: bool) -> bool:
+    for bucket in ("net_qty", "resting_qty"):
+        qty = int(own[bucket].get(lane.FOUR_HR_MARKET, 0))
+        if qty and (qty > 0) != want_long:
+            return True
+    return False
+
+
+def _four_hr_entry_gate_locked(broker, base: Path, direction: str, *, cfg, lane_broker_factory,
+                               env, allow_yield: bool) -> tuple[bool, str]:
+    side = str(direction or "").upper()
+    if side not in {"LONG", "SHORT"}:
+        return False, "four_hr_direction_unknown"
+    want_long = side == "LONG"
+    try:
+        own = lane.ownership_snapshot(base)
     except lane.LaneStateError as exc:
         return False, f"two_setup_state_unreadable:{str(exc)[:80]}"
     if own is None:
         return False, "two_setup_state_missing"
     if own["unresolved"]:
         return False, "two_setup_submission_unresolved"
-    want = 1 if str(direction).upper() == "LONG" else -1
-    for bucket in ("net_qty", "resting_qty"):
-        lane_mnq = int(own[bucket].get(lane.FOUR_HR_MARKET, 0))
-        if lane_mnq and (lane_mnq > 0) != (want > 0):
-            # Tradovate nets by contract: a 4HR entry against a lane position
-            # (or a lane entry that may fill) would offset and orphan brackets.
+    yielded = False
+    if _opposite_mnq(own, want_long):
+        if not allow_yield:
             return False, "two_setup_opposite_direction_open"
+        ok, why = _yield_mnq_to_four_hr(base, want_long, cfg=cfg,
+                                        lane_broker_factory=lane_broker_factory, env=env)
+        if not ok:
+            return False, why
+        yielded = True
+        try:
+            own = lane.ownership_snapshot(base)
+        except lane.LaneStateError as exc:
+            return False, f"two_setup_state_unreadable:{str(exc)[:80]}"
+        if own is None or own["unresolved"] or _opposite_mnq(own, want_long):
+            return False, "two_setup_yield_incomplete"
+    attempts = YIELD_ACCOUNT_CHECKS if yielded else 1
+    why = "account_not_checked"
+    for attempt in range(attempts):
+        try:
+            net, working = TradovateLaneAdapter(broker).account_state()
+        except Exception as exc:  # noqa: BLE001
+            why = f"broker_state_unreadable:{type(exc).__name__}"
+        else:
+            ok, why = account_explained(net, working, own=own, four_hr_net={}, four_hr_ids=set())
+            if ok:
+                return True, ("broker_account_explained_after_two_setup_yield" if yielded
+                              else "broker_account_explained_by_two_setup_lane")
+        if attempt + 1 < attempts:
+            _sleep(YIELD_ACCOUNT_CHECK_PAUSE_SECONDS)
+    return False, (f"two_setup_yield_account_unconfirmed:{why}" if yielded else why)
+
+
+def _yield_one(cfg, base, state, settings, four_hr, adapter, key, row) -> Optional[dict[str, Any]]:
+    """Step one opposite-direction lane MNQ order aside. Returns the outcome event."""
+    ids = row.get("order_ids") or {}
+    if row["status"] == lane.RESTING:
+        result = adapter.cancel_confirmed(ids.get("entry"), ids.get("target"), ids.get("stop"))
+        entry_result = result.get(ids.get("entry"))
+        if entry_result == "dead":
+            row["status"] = lane.CANCELLED
+            row["cancel_reason"] = YIELD_REASON
+            adapter.note_closed(row["client_order_id"])
+            event = _base_row(settings, "NO_FILL", candidate_key=key, market=row["market"],
+                              strategy=row["strategy"], setup=row["setup"],
+                              reason=YIELD_REASON, order_ids=ids)
+            _append_event(base, state["trading_date"], event)
+            return event
+        if entry_result != "filled":
+            return _mark_reconcile(cfg, base, state, settings, key, row,
+                                   "yield_entry_cancel_unconfirmed")
+        # Filled since the last poll: it is an open position now (its children
+        # were just cancelled), so close it like any other open one.
+        _mark_filled(base, state, settings, four_hr, adapter, key, row)
+    if row["status"] == lane.OPEN:
+        return _close_open_position(cfg, base, state, settings, four_hr, adapter, key, row,
+                                    reason=YIELD_REASON, valid=False)
+    return None
+
+
+def _yield_mnq_to_four_hr(base: Path, want_long: bool, *, cfg, lane_broker_factory,
+                          env) -> tuple[bool, str]:
+    env = os.environ if env is None else env
+    if lane.broker_env_errors(env):
+        return False, "two_setup_yield_broker_env_invalid"
+    settings = lane.load_settings(env)
     try:
-        net, working = TradovateLaneAdapter(broker).account_state()
+        factory = lane_broker_factory or (lambda: _broker_factory(base))
+        adapter = TradovateLaneAdapter(factory())
     except Exception as exc:  # noqa: BLE001
-        return False, f"broker_state_unreadable:{type(exc).__name__}"
-    ok, why = account_explained(net, working, own=own, four_hr_net={}, four_hr_ids=set())
-    if not ok:
-        return False, why
-    return True, "broker_account_explained_by_two_setup_lane"
+        return False, f"two_setup_yield_broker_unavailable:{type(exc).__name__}"
+    try:
+        state = lane.load_state(base, lane.trading_day(datetime.now(timezone.utc)))
+    except lane.LaneStateError as exc:
+        return False, f"two_setup_state_unreadable:{str(exc)[:80]}"
+    try:
+        four_hr = lane.four_hr_exposures(base)
+    except lane.LaneStateError:
+        four_hr = []
+    stepped: list[dict[str, Any]] = []
+    complete = True
+    for key, row in list(lane.live_orders(state).items()):
+        if str(row["market"]).upper() != lane.FOUR_HR_MARKET:
+            continue
+        if (str(row["direction"]).upper() == "LONG") == want_long:
+            continue
+        prior = row["status"]
+        try:
+            _yield_one(cfg, base, state, settings, four_hr, adapter, key, row)
+        except Exception as exc:  # noqa: BLE001 — never assume the step-aside worked
+            logger.exception("two-setup yield to 4HR failed for %s", key)
+            _mark_reconcile(cfg, base, state, settings, key, row,
+                            f"yield_error:{type(exc).__name__}")
+        if row["status"] in lane.EXPOSURE_STATUSES:
+            complete = False
+        event = _base_row(settings, YIELD_REASON, candidate_key=key, market=row["market"],
+                          strategy=row["strategy"], setup=row["setup"], direction=row["direction"],
+                          prior_status=prior, result_status=row["status"],
+                          four_hr_direction="LONG" if want_long else "SHORT",
+                          valid_outcome=False, **_metrics_fields(state, four_hr))
+        _append_event(base, state["trading_date"], event)
+        stepped.append(row)
+    lane.update_peaks(state, four_hr)
+    lane.save_state(base, state)
+    _write_daily_metrics(base, state, settings)
+    if stepped:
+        lines = []
+        for row in stepped:
+            side = "Buy" if str(row["direction"]).upper() == "LONG" else "Sell"
+            done = {lane.CLOSED: "closed", lane.CANCELLED: "cancelled before it filled"}.get(
+                row["status"], "NOT confirmed — needs a manual check")
+            lines.append(f"{side} 1 MNQ ({row['setup']}): {done}")
+        _alert(cfg, "ℹ️ Demo two-setup MNQ trade stepped aside for 4HR\n"
+                    + "\n".join(lines) + "\n"
+                    "Why: the 4HR demo setup signalled the other way on MNQ, and the demo account "
+                    "holds only one direction per market\n"
+                    "These trades are marked as closed for 4HR, not counted as normal wins or losses\n"
+                    "-# details: TWO_SETUP_DEMO_YIELDED_TO_4HR")
+    return (True, "two_setup_yielded") if complete else (False, "two_setup_yield_unconfirmed")
 
 
 def four_hr_should_resolve_by_ids(base_log_dir) -> bool:

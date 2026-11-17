@@ -678,7 +678,7 @@ def test_four_hr_gate_tolerates_exactly_the_lane_position(tmp_path):
     broker = _GateBroker([{"netPos": 1, "contractId": 7}],
                          [{"id": 502, "ordStatus": "Working"}, {"id": 503, "ordStatus": "Working"}])
     assert runtime.four_hr_entry_gate(broker, tmp_path, "LONG")[0] is True
-    assert runtime.four_hr_entry_gate(broker, tmp_path, "SHORT") == (
+    assert runtime.four_hr_entry_gate(broker, tmp_path, "SHORT", allow_yield=False) == (
         False, "two_setup_opposite_direction_open")
     foreign = _GateBroker([{"netPos": 1, "contractId": 7}],
                           [{"id": 502, "ordStatus": "Working"}, {"id": 999, "ordStatus": "Working"}])
@@ -696,7 +696,7 @@ def test_four_hr_gate_tolerates_an_unpolled_resting_fill(tmp_path):
     assert runtime.four_hr_entry_gate(unpolled_fill, tmp_path, "LONG")[0] is True
     still_resting = _GateBroker([], [{"id": 501, "ordStatus": "Working"}])
     assert runtime.four_hr_entry_gate(still_resting, tmp_path, "LONG")[0] is True
-    assert runtime.four_hr_entry_gate(still_resting, tmp_path, "SHORT") == (
+    assert runtime.four_hr_entry_gate(still_resting, tmp_path, "SHORT", allow_yield=False) == (
         False, "two_setup_opposite_direction_open")
     too_many = _GateBroker([{"netPos": 2, "contractId": 7}], [])
     assert runtime.four_hr_entry_gate(too_many, tmp_path, "LONG")[0] is False
@@ -725,6 +725,202 @@ def test_four_hr_core_gate_unchanged_without_lane_state(tmp_path):
     # Outside the isolated layout the lane is never consulted.
     assert core._account_entry_gate(explained, log_dir=tmp_path, direction="LONG") == (
         False, "broker_account_not_flat")
+
+
+# ───────────────────── 4HR priority: the lane steps aside ───────────────────
+
+
+def _lane_mnq(rig, *, direction="LONG", fill=True, poll=True):
+    stop = 19_950.0 if direction == "LONG" else 20_050.0
+    _bar(rig, 12, 0, [_s22(direction=direction, stop=stop)])
+    row = next(iter(_state(rig)["orders"].values()))
+    if fill:
+        rig.acct.fill_entry(row["order_ids"]["entry"], row["entry"])
+        if poll:
+            _bar(rig, 12, 15)
+            assert next(iter(_state(rig)["orders"].values()))["status"] == lane.OPEN
+    return row
+
+
+def _gate(rig, direction="SHORT", **kw):
+    return runtime.four_hr_entry_gate(rig.acct, rig.base, direction, cfg=rig.cfg,
+                                      lane_broker_factory=lambda: rig.acct, env=_env(), **kw)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch):
+    monkeypatch.setattr(runtime, "_sleep", lambda s: None)
+
+
+def test_four_hr_short_makes_open_lane_long_close_first(rig, no_sleep):
+    row = _lane_mnq(rig)
+    rig.acct.close_price = 20_010.0
+    assert _gate(rig, "SHORT") == (True, "broker_account_explained_after_two_setup_yield")
+    ids = row["order_ids"]
+    # Its own stop + target are cancelled, then ONE 1-lot close: account flat on MNQ.
+    assert {ids["target"], ids["stop"]} <= set(rig.acct.cancels)
+    assert rig.acct.closes == [("MNQ", "LONG")]
+    assert rig.acct.net["MNQ"] == 0
+    after = next(iter(_state(rig)["orders"].values()))
+    assert after["status"] == lane.CLOSED
+    assert after["exit_reason"] == runtime.YIELD_REASON
+    assert after["valid_outcome"] is False  # not a normal win/loss
+    events = _events(rig)
+    outcome = [e for e in events if e["event"] == "OUTCOME"][-1]
+    assert outcome["exit_reason"] == runtime.YIELD_REASON and outcome["valid_outcome"] is False
+    yielded = [e for e in events if e["event"] == runtime.YIELD_REASON]
+    assert yielded and yielded[-1]["four_hr_direction"] == "SHORT"
+    assert yielded[-1]["evidence_class"] == lane.EVIDENCE_CLASS
+    # Realized P&L still counts toward the lane's own daily loss budget.
+    assert _state(rig)["realized_net_pnl"] == outcome["net_pnl_usd"]
+    alert = rig.alerts[-1]
+    assert "stepped aside for 4HR" in alert and "Buy 1 MNQ" in alert
+    assert "LONG" not in alert and "SHORT" not in alert
+
+
+def test_four_hr_cancels_resting_lane_entry_without_a_market_close(rig, no_sleep):
+    _lane_mnq(rig, fill=False)
+    assert _gate(rig, "SHORT")[0] is True
+    after = next(iter(_state(rig)["orders"].values()))
+    assert after["status"] == lane.CANCELLED
+    assert after["cancel_reason"] == runtime.YIELD_REASON
+    assert rig.acct.closes == []
+    assert [e["reason"] for e in _events(rig) if e["event"] == "NO_FILL"] == [runtime.YIELD_REASON]
+
+
+def test_four_hr_closes_a_resting_entry_that_filled_since_the_last_poll(rig, no_sleep):
+    _lane_mnq(rig, poll=False)
+    rig.acct.close_price = 19_990.0
+    assert _gate(rig, "SHORT")[0] is True
+    assert rig.acct.closes == [("MNQ", "LONG")]
+    after = next(iter(_state(rig)["orders"].values()))
+    assert after["status"] == lane.CLOSED and after["exit_reason"] == runtime.YIELD_REASON
+    assert [e["event"] for e in _events(rig)].count("FILL") == 1
+
+
+def test_lane_stop_already_hit_is_recorded_as_stop_not_as_yield(rig, no_sleep):
+    row = _lane_mnq(rig)
+    rig.acct.fill_child(row["order_ids"]["stop"], 19_950.0)  # not yet polled by the lane
+    assert _gate(rig, "SHORT")[0] is True
+    after = next(iter(_state(rig)["orders"].values()))
+    assert after["exit_reason"] == "STOP_HIT" and after["valid_outcome"] is True
+    assert rig.acct.closes == []
+
+
+def test_unconfirmed_close_blocks_four_hr_and_asks_for_a_manual_check(rig, no_sleep, monkeypatch):
+    _lane_mnq(rig)
+    monkeypatch.setattr(FakeAdapter, "close_at_market",
+                        lambda self, **kw: {"status": "unknown", "reason": "close_fill_unconfirmed"})
+    assert _gate(rig, "SHORT") == (False, "two_setup_yield_unconfirmed")
+    after = next(iter(_state(rig)["orders"].values()))
+    assert after["status"] == lane.RECONCILE_REQUIRED
+    assert any("manual check" in a for a in rig.alerts)
+    # Still unresolved on the next 4HR attempt: blocked, nothing else sent.
+    assert _gate(rig, "SHORT") == (False, "two_setup_submission_unresolved")
+
+
+def test_account_not_flat_after_step_aside_still_blocks_four_hr(rig, no_sleep):
+    _lane_mnq(rig)
+    rig.acct.close_price = 20_010.0
+    rig.acct.foreign_orders = {999}
+    ok, why = _gate(rig, "SHORT")
+    assert ok is False and why.startswith("two_setup_yield_account_unconfirmed:")
+
+
+def test_same_direction_and_other_market_are_left_alone(rig, no_sleep):
+    _lane_mnq(rig)
+    assert _gate(rig, "LONG") == (True, "broker_account_explained_by_two_setup_lane")
+    assert rig.acct.closes == []
+    assert next(iter(_state(rig)["orders"].values()))["status"] == lane.OPEN
+
+
+def test_mes_position_is_never_closed_for_four_hr(rig, no_sleep):
+    _bar(rig, 12, 0, [_s22(entry=6_000.25, stop=5_990.0, direction="LONG")], market="MES",
+         close=6_000.0)
+    row = next(iter(_state(rig)["orders"].values()))
+    rig.acct.fill_entry(row["order_ids"]["entry"], 6_000.25)
+    assert _gate(rig, "SHORT") == (True, "broker_account_explained_by_two_setup_lane")
+    assert rig.acct.closes == []
+
+
+def test_no_step_aside_when_four_hr_would_be_refused_anyway(rig, no_sleep):
+    _lane_mnq(rig)
+    assert _gate(rig, "SHORT", allow_yield=False) == (False, "two_setup_opposite_direction_open")
+    assert rig.acct.closes == [] and rig.acct.cancels == []
+
+
+def test_four_hr_gate_gives_up_when_lane_lock_is_held(tmp_path, monkeypatch):
+    _lane_state_with(tmp_path)
+    monkeypatch.setattr(runtime, "FOUR_HR_WAITS_FOR_LANE_SECONDS", 0.2)
+    broker = _GateBroker([{"netPos": 1, "contractId": 7}],
+                         [{"id": 502, "ordStatus": "Working"}, {"id": 503, "ordStatus": "Working"}])
+    with runtime._lane_lock(tmp_path):
+        assert runtime.four_hr_entry_gate(broker, tmp_path, "LONG") == (False, "two_setup_lane_busy")
+    assert runtime.four_hr_entry_gate(broker, tmp_path, "LONG")[0] is True
+
+
+def test_lane_gives_up_its_entry_when_four_hr_holds_the_collector_lock(rig, monkeypatch):
+    import fcntl
+
+    from context import wide_stop_forward_collector as collector
+    from context import wide_stop_ledger_paper as ledger
+    from context.wide_stop_demo_runtime import isolated_log_dir
+
+    isolated = isolated_log_dir(rig.base)
+    (isolated / ledger.JOURNAL_ROOT).mkdir(parents=True)
+    monkeypatch.setattr(runtime, "LANE_WAITS_FOR_4HR_SECONDS", 0.2)
+    # Hold ONLY the file lock the collector uses (pins the path, not just the
+    # in-process lock).
+    path = isolated / collector.contract.JOURNAL_ROOT / ".forward_collector.lock"
+    with path.open("a") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            _bar(rig, 12, 0, [_s22()])
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    assert rig.acct.submits == []
+    assert _events(rig)[-1]["skip_reason"] == "four_hr_lock_busy"
+    _bar(rig, 12, 15, [_s22(entry=20_003.0)])
+    assert len(rig.acct.submits) == 1
+    # And the collector's own context manager is honoured (in-process lock too).
+    with collector._collector_lock(isolated):
+        _bar(rig, 12, 30, [_s22(entry=20_006.0)])
+    assert len(rig.acct.submits) == 1
+
+
+def test_four_hr_core_asks_lane_to_step_aside_only_when_its_slot_is_free(tmp_path, monkeypatch):
+    from context import wide_stop_demo_state as demo_state
+    import context.wide_stop_demo_runtime as demo
+    from tests import test_wide_stop_demo_runtime as fourhr
+
+    fourhr._demo_env(monkeypatch)
+    fourhr._patch_candidate(monkeypatch, fourhr.FOUR_HR)
+    seen = []
+
+    def fake_gate(broker, base, direction, **kw):
+        seen.append((Path(base), direction, kw.get("allow_yield"), kw.get("cfg") is not None))
+        return False, "test_gate"
+
+    monkeypatch.setattr(runtime, "four_hr_entry_gate", fake_gate)
+    for name, slots_full in (("free", False), ("full", True)):
+        base = tmp_path / name
+        lane.save_state(base, lane.empty_state(DAY))
+        if slots_full:
+            root = fourhr._root(base)
+            st = demo_state.load_state(root, fourhr.DAY)
+            for i in range(demo_state.MAX_FILLS_PER_DAY):
+                demo_state.reserve_slot(st, f"c-{i}", fourhr.FOUR_HR)
+                demo_state.confirm_slot(st, f"c-{i}", fourhr.FOUR_HR)
+            demo_state.save_state(root, st)
+        broker = fourhr._FakeBroker()
+        demo.process_demo_five_min_bar(
+            payload=fourhr._payload(), cfg=fourhr._cfg(), bars_5m=[], log_dir=base,
+            for_date=fourhr.DAY, broker_factory=lambda: broker,
+        )
+        assert broker.execute_calls == 0
+    # Slots full: 4HR is refused BEFORE the account gate, so the lane is never
+    # asked to step aside for an entry that cannot happen.
+    assert seen == [(tmp_path / "free", "LONG", True, True)]
 
 
 class _ResolveBroker(_GateBroker):

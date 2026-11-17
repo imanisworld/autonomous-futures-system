@@ -145,18 +145,22 @@ def _two_setup_state_exists(log_dir) -> Optional[Path]:
     return base if two_setup.state_path(base).exists() else None
 
 
-def _account_entry_gate(broker, log_dir=None, direction=None) -> tuple[bool, str]:
+def _account_entry_gate(broker, log_dir=None, direction=None, cfg=None,
+                        allow_yield=True) -> tuple[bool, str]:
     """Conservatively require the visible Tradovate account to be flat/clean.
 
     Only when the two-setup demo lane has state on this box is the account
-    allowed to carry that lane's own orders/positions (exact ids and net qty);
-    anything else still blocks. Without that state this is the original gate.
+    allowed to carry that lane's own orders/positions (exact ids and net qty),
+    and an opposite-direction lane MNQ order steps aside for 4HR first
+    (``allow_yield``); anything else still blocks. Without that state this is
+    the original gate.
     """
     two_setup_base = _two_setup_state_exists(log_dir)
     if two_setup_base is not None:
         from context.two_setup_demo_runtime import four_hr_entry_gate
 
-        return four_hr_entry_gate(broker, two_setup_base, str(direction or ""))
+        return four_hr_entry_gate(broker, two_setup_base, str(direction or ""), cfg=cfg,
+                                  allow_yield=bool(allow_yield))
     try:
         positions = _list_positions(broker)
         orders = _list_orders(broker)
@@ -949,7 +953,11 @@ def process_demo_five_min_bar(
             if getattr(broker, "is_live", True):
                 raise ValueError("wide-stop demo route refuses a live broker")
             account_ok, account_reason = _account_entry_gate(
-                broker, log_dir=log_dir, direction=setup.direction
+                broker, log_dir=log_dir, direction=setup.direction, cfg=cfg,
+                # Only make the two-setup lane step aside if the slot check
+                # right below would let this 4HR entry through.
+                allow_yield=(key not in state["slots"]
+                             and demo_state.slots_used(state) < demo_state.MAX_FILLS_PER_DAY),
             )
             if not account_ok:
                 audit = _journal_block(
