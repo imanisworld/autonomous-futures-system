@@ -1,6 +1,22 @@
 # Agent Work State
 
-## START HERE — 2026-11-11 docs-only current-state refresh
+## START HERE — 2026-11-19 two-setup DEMO lane, PR #1294 round-2 fixes
+
+Implementation PR, draft. Not merged, not deployed, lane disabled by default. Do not deploy from this note.
+
+| Item | State |
+|---|---|
+| **Branch** | `claude/two-setup-demo-lane-mes-mnq` (PR #1294, draft). Base `e147b0a` (#1293). |
+| **Code head** | `21bd34e`: round-2 fixes for review AFS-0784 (CHANGES REQUIRED). Later commits on the branch are docs only; code blobs are unchanged from `21bd34e`. |
+| **What it is** | Tradovate DEMO lane for `strat_22_continuation` + `ema_pullback_trend` on MES/MNQ. Design and limits: `docs/two-setup-demo-lane.md`. |
+| **Round-2 design (PM ruling)** | Lane flat on MES and MNQ for bars starting 09:30-11:05 ET (bar-start clock, same as 4HR). Entries 11:05-15:45 ET with the full 3-per-market cap, 4HR counted. 2-MNQ-slot reservation and the "lane yields" step-aside are removed. 4HR entry gate is byte-identical to base. 4HR resolve hook fails closed. Lane closes prove the lot is held under the 4HR lock, else reconcile with nothing sent. Daily budget uses gross losses. |
+| **Strategy verdicts** | Unchanged. Both setups remain rejected as candidates by #911. The lane is an execution route with no verdict and no promotion path. |
+| **Halts** | `RiskEngine` has no global halt switch and the lane does not call it. The lane honors `demo_execution_hold_sessions` and the live-trading refusal (operator chose doc-only). |
+| **Tests** | CI `tests` green on `21bd34e`. Local: lane 118 passed; lane + 4HR demo + runner/feeds 202 passed. Full-suite local failure set identical to `44db0bd` (sandbox-only). |
+| **Unverified** | Real Tradovate demo acceptance of the OSO, 1-lot close and restore stop; box `log_dir`. |
+| **NEXT** | Independent Futures re-review of the code at `21bd34e` (auto-fix off). Then a prereg, staged rollback and an explicit operator GO before any deploy. Operator adds the lane env vars to the box `.env` only after that. |
+
+## Previous — 2026-11-11 docs-only current-state refresh
 
 Docs only. No code, config, ledger, or execution change. Do not deploy from this note. Do not rerun or re-score a slice. Do not edit #1262 or #1260.
 

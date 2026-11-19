@@ -83,6 +83,12 @@ Execution posture is recorded separately and may include **research only**, **ob
 
 ---
 
+## Demo execution routes (no verdict)
+
+> **Two-setup Tradovate DEMO lane (PR #1294, draft, not merged, not deployed, disabled by default).** A guarded DEMO order route for the shadow setups `strat_22_continuation` and `ema_pullback_trend` on MES/MNQ: 1 contract per order, flat 09:30-11:05 ET (bar start), entries 11:05-15:45 ET, up to 3 per market including 4HR, $200 stop-risk cap, $1,000 gross-loss daily budget, own evidence directory `two_setup_demo/` with `promotion_path=false`. **This route assigns no evidence verdict and changes no row above.** Both setups remain rejected as candidates by the #911 family audit (2026-09-22, see Pending Research). Runtime enablement is box/config truth. Design and limits: `docs/two-setup-demo-lane.md`.
+
+---
+
 ## Detailed Strategy Profiles
 
 ---
