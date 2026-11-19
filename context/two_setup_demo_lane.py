@@ -21,17 +21,24 @@ Contract, in one place:
   resting entry order, a pending submission and an open position each count
   as one exposure. Open or pending 4HR demo positions count toward the same 3.
   4HR keeps its own cap of 1 (unchanged, in ``wide_stop_demo_state``).
-* During the 4HR window (09:30-11:00 ET) this lane may hold at most
-  ``max_open_per_market - 1`` MNQ exposures, so one MNQ slot always stays free
-  for 4HR and MNQ never exceeds 3 in total.
+* Flat window [09:30:00, 11:05:00) ET (PM ruling, replaces the old MNQ slot
+  reservation): the lane holds NO position and NO resting order on MES or MNQ
+  while 4HR can enter. Measured on the BAR-START clock, the same basis 4HR's
+  detection window uses (``wide_stop_forward_collector._in_detection_window``:
+  bar start in [09:30, 11:00), so 4HR's last entry bar is the 10:55 5m bar).
+  New lane entries need a bar that starts in [11:05, 15:45) ET; anything the
+  lane still holds when a bar starts inside the flat window is cancelled /
+  closed. Outside the window the full per-market cap applies, 4HR positions
+  still counting toward it.
 * A signal whose stop risk exceeds ``max_stop_risk_usd`` per contract is
   skipped and journaled. MNQ $0.50/tick, MES $1.25/tick (canonical metadata).
 * Lane daily loss budget: a new entry is blocked when
-  ``realized_loss_today + open_risk_at_stop + new_trade_risk > daily_loss_limit``.
-  ``realized_loss_today = max(0, -net_realized_pnl_today)`` (commission
-  included). Exactly at the limit is allowed. Trading day = America/New_York
-  calendar date; the lane only enters 09:30-15:45 ET and closes everything at
-  15:45 ET, so no lane position spans two trading days.
+  ``gross_realized_losses_today + open_risk_at_stop + new_trade_risk > daily_loss_limit``.
+  ``gross_realized_losses_today`` is the SUM OF LOSING TRADES (net of
+  commission); winners never offset it, so morning wins cannot let later
+  losses pass the limit. Exactly at the limit is allowed. Trading day =
+  America/New_York calendar date; the lane only enters 11:05-15:45 ET and
+  closes everything at 15:45 ET, so no lane position spans two trading days.
 * Evidence lives under ``<log_dir>/two_setup_demo/`` only, tagged
   ``evidence_lane=two_setup_demo_v1``. It is never written to the 4HR demo,
   shadow, paper or real-book journals and nothing here reads their P&L.
@@ -81,14 +88,17 @@ CEILING_DAILY_LOSS_LIMIT_USD = 1000.0
 
 FOUR_HR_STRATEGY = "strat_4hr_retrigger"
 FOUR_HR_MARKET = "MNQ"
-FOUR_HR_WINDOW_START = time(9, 30)
-FOUR_HR_WINDOW_END = time(11, 0)
-FOUR_HR_RESERVED_MNQ_SLOTS = 1
+#: Lane must be completely flat on MES and MNQ for bars STARTING in
+#: [FLAT_WINDOW_START, FLAT_WINDOW_END) ET. 4HR's detection window is bar start
+#: in [09:30, 11:00); its last entry bar is the 10:55 5m bar, which closes at
+#: 11:00. 11:05 leaves one full 5m bar of margin after that.
+FLAT_WINDOW_START = time(9, 30)
+FLAT_WINDOW_END = time(11, 5)
 FOUR_HR_DEMO_STATE_RELPATH = Path(
     "tradovate_demo_evidence", "hypothetical_ledger", "tradovate_demo", "demo_state.json"
 )
 
-ENTRY_WINDOW_START = time(9, 30)
+ENTRY_WINDOW_START = FLAT_WINDOW_END
 #: No new entry at/after this; resting entries are cancelled and open
 #: positions closed on the first lane call at/after it.
 EOD_CLOSE_ET = time(15, 45)
@@ -146,7 +156,7 @@ class LaneSettings:
             "epoch_start": self.epoch_start,
             "errors": list(self.errors),
             "contracts_per_order": CONTRACTS_PER_ORDER,
-            "four_hr_reserved_mnq_slots_in_window": FOUR_HR_RESERVED_MNQ_SLOTS,
+            "four_hr_flat_window_et": f"{FLAT_WINDOW_START:%H:%M}-{FLAT_WINDOW_END:%H:%M} (bar start)",
         }
 
 
@@ -276,13 +286,15 @@ def trading_day(ts: datetime) -> date:
     return _et(ts).date()
 
 
-def in_four_hr_window(ts: datetime) -> bool:
-    local = _et(ts).time().replace(tzinfo=None)
-    return FOUR_HR_WINDOW_START <= local < FOUR_HR_WINDOW_END
+def in_flat_window(bar_start: datetime) -> bool:
+    """True when a bar STARTING at ``bar_start`` lies in the 4HR flat window."""
+    local = _et(bar_start).time().replace(tzinfo=None)
+    return FLAT_WINDOW_START <= local < FLAT_WINDOW_END
 
 
-def in_entry_window(ts: datetime) -> bool:
-    local = _et(ts)
+def in_entry_window(bar_start: datetime) -> bool:
+    """Weekday bar whose START is in [11:05, 15:45) ET (bar-start clock, as 4HR)."""
+    local = _et(bar_start)
     if local.weekday() >= 5:
         return False
     clock = local.time().replace(tzinfo=None)
@@ -354,11 +366,15 @@ def evaluate_admission(
     entry: float,
     stop: float,
     target: float,
-    now: datetime,
+    bar_start: datetime,
     exposures: list[Exposure],
-    realized_net_pnl_today: float,
+    realized_gross_loss_today: float,
 ) -> Admission:
-    """Every lane entry limit, in one ordered place. First failure wins."""
+    """Every lane entry limit, in one ordered place. First failure wins.
+
+    ``bar_start`` is the signal bar's START time (the 4HR window's basis).
+    ``realized_gross_loss_today`` is the sum of today's losing trades (>= 0).
+    """
     market = str(market).upper()
     direction = str(direction).upper()
     detail: dict[str, Any] = {"market": market, "strategy": strategy, "direction": direction}
@@ -375,7 +391,9 @@ def evaluate_admission(
         return deny("strategy_not_in_lane")
     if market not in MARKETS:
         return deny("market_not_in_lane")
-    if not in_entry_window(now):
+    if in_flat_window(bar_start):
+        return deny("four_hr_flat_window")
+    if not in_entry_window(bar_start):
         return deny("outside_entry_window")
     if direction not in {"LONG", "SHORT"}:
         return deny("invalid_geometry", why="direction")
@@ -404,16 +422,11 @@ def evaluate_admission(
                   market_cap=settings.max_open_per_market)
     if total >= settings.max_open_per_market:
         return deny("market_cap_full")
-    if market == FOUR_HR_MARKET and in_four_hr_window(now):
-        lane_mnq_cap = settings.max_open_per_market - FOUR_HR_RESERVED_MNQ_SLOTS
-        detail["lane_mnq_cap_in_4hr_window"] = lane_mnq_cap
-        if own >= lane_mnq_cap:
-            return deny("mnq_slot_reserved_for_4hr")
 
-    realized_loss = round(max(0.0, -float(realized_net_pnl_today)), 2)
+    realized_loss = round(max(0.0, float(realized_gross_loss_today)), 2)
     open_risk = round(sum(e.risk_usd for e in exposures if e.lane == "two_setup"), 2)
     projected = round(realized_loss + open_risk + risk, 2)
-    detail.update(realized_loss_today_usd=realized_loss, open_risk_usd=open_risk,
+    detail.update(gross_realized_loss_today_usd=realized_loss, open_risk_usd=open_risk,
                   projected_loss_at_stops_usd=projected,
                   daily_loss_limit_usd=settings.daily_loss_limit_usd)
     if projected > settings.daily_loss_limit_usd + 1e-9:
@@ -500,6 +513,22 @@ def _read_raw(path: Path) -> dict[str, Any]:
     except (TypeError, ValueError) as exc:
         raise LaneStateError(f"two-setup scalar malformed: {exc}") from exc
     return raw
+
+
+def realized_gross_loss(state: dict[str, Any]) -> float:
+    """Sum of today's LOSING trades (net of commission), as a positive number.
+    Winning trades never reduce it."""
+    total = 0.0
+    for row in state["orders"].values():
+        if row.get("status") != CLOSED:
+            continue
+        try:
+            net = float(row.get("net_pnl_usd"))
+        except (TypeError, ValueError):
+            continue
+        if net < 0:
+            total += -net
+    return round(total, 2)
 
 
 def live_orders(state: dict[str, Any]) -> dict[str, dict[str, Any]]:

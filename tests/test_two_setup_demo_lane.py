@@ -1,11 +1,13 @@
 """Two-setup Tradovate DEMO lane (strat_22_continuation + ema_pullback_trend, MES/MNQ).
 
 Covers every limit in the build spec with a test: one contract per order, the
-lane's own 3-per-market cap (4HR counts toward it, 4HR keeps cap 1), the MNQ
-slot kept free for 4HR during 09:30-11:00 ET, the $200 stop-risk skip, the
-$1,000 lane daily loss budget (exact / just over / open-risk only /
-realized-loss only), fail-closed settings, demo-only routing, evidence
-separation, per-trade/per-day metrics, and the 4HR coexistence hooks.
+lane's own 3-per-market cap (4HR counts toward it, 4HR keeps cap 1), the
+09:30-11:05 ET flat window on BOTH markets (bar-start clock, same as 4HR),
+the $200 stop-risk skip, the $1,000 lane daily loss budget on GROSS realized
+losses (exact / just over / open-risk only / realized-loss only), fail-closed
+settings, demo-only routing, evidence separation, per-trade/per-day metrics,
+lane closes that first prove the lot is still held (under the 4HR lock), the
+unchanged 4HR entry gate and the fail-closed 4HR resolve hook.
 """
 from __future__ import annotations
 
@@ -62,10 +64,11 @@ def _exp(market, n, lane_name="two_setup", direction="LONG", risk=100.0, status=
 def _admit(settings=None, *, market="MNQ", direction="LONG", entry=20_000.0, stop=19_950.0,
            target=20_100.0, now=None, exposures=(), realized=0.0,
            strategy="strat_22_continuation_observed"):
+    """``now`` is the signal BAR START; ``realized`` the gross realized loss (>= 0)."""
     return lane.evaluate_admission(
         settings or _settings(), strategy=strategy, market=market, direction=direction,
-        entry=entry, stop=stop, target=target, now=now or _utc(12, 0),
-        exposures=list(exposures), realized_net_pnl_today=realized,
+        entry=entry, stop=stop, target=target, bar_start=now or _utc(12, 0),
+        exposures=list(exposures), realized_gross_loss_today=realized,
     )
 
 
@@ -138,7 +141,7 @@ def test_market_cap_three_counts_four_hr_and_skips_when_full():
                   exposures=_exp("MES", 2)).allowed
     full = _admit(market="MES", entry=6000, stop=5990, target=6020, exposures=_exp("MES", 3))
     assert (full.allowed, full.reason) == (False, "market_cap_full")
-    # Outside the 4HR window: 2 lane MNQ + 1 open 4HR = 3 -> full.
+    # 2 lane MNQ + 1 open 4HR = 3 -> full (4HR still counts after 11:05).
     mixed = _exp("MNQ", 2) + _exp("MNQ", 1, lane_name="4hr", status="position")
     res = _admit(exposures=mixed, now=_utc(12, 0))
     assert (res.allowed, res.reason) == (False, "market_cap_full")
@@ -150,35 +153,6 @@ def test_market_cap_three_counts_four_hr_and_skips_when_full():
 def test_cap_setting_lower_than_three_is_respected():
     s = _settings(**{lane.MAX_OPEN_ENV: "1"})
     assert _admit(s, exposures=_exp("MNQ", 1)).reason == "market_cap_full"
-
-
-def test_four_hr_window_keeps_one_mnq_slot_free():
-    in_window = _utc(10, 0)
-    assert _admit(exposures=_exp("MNQ", 1), now=in_window).allowed
-    res = _admit(exposures=_exp("MNQ", 2), now=in_window)
-    assert (res.allowed, res.reason) == (False, "mnq_slot_reserved_for_4hr")
-    # Window edges: 09:30 inclusive, 11:00 exclusive.
-    assert _admit(exposures=_exp("MNQ", 2), now=_utc(9, 30)).reason == "mnq_slot_reserved_for_4hr"
-    assert _admit(exposures=_exp("MNQ", 2), now=_utc(11, 0)).allowed
-    # MES is not touched by the 4HR reservation.
-    assert _admit(market="MES", entry=6000, stop=5990, target=6020,
-                  exposures=_exp("MES", 2), now=in_window).allowed
-
-
-def test_mnq_total_never_exceeds_three_in_the_window():
-    """Simulate a busy window: lane fills what it may, then 4HR enters."""
-    exposures: list = []
-    now = _utc(9, 45)
-    for _ in range(5):
-        if _admit(exposures=exposures, now=now).allowed:
-            exposures += _exp("MNQ", 1)
-    assert len(exposures) == 2  # one slot left for 4HR
-    # 4HR (its own lane, cap 1) takes the reserved slot.
-    exposures += _exp("MNQ", 1, lane_name="4hr", status="position")
-    for _ in range(3):
-        res = _admit(exposures=exposures, now=now)
-        assert res.allowed is False
-    assert len([e for e in exposures if e.market == "MNQ"]) == 3
 
 
 def test_stop_risk_cap_200_per_contract():
@@ -204,7 +178,7 @@ def test_daily_budget_exactly_at_limit_is_allowed():
 
 def test_daily_budget_just_over_is_blocked():
     exposures = _exp("MES", 2, risk=200.0) + _exp("MNQ", 2, risk=200.0)
-    res = _admit(entry=20_000, stop=19_900, target=20_200, exposures=exposures, realized=-0.01)
+    res = _admit(entry=20_000, stop=19_900, target=20_200, exposures=exposures, realized=0.01)
     assert (res.allowed, res.reason) == (False, "daily_loss_budget")
     assert res.detail["projected_loss_at_stops_usd"] == 1000.01
 
@@ -215,22 +189,42 @@ def test_daily_budget_open_risk_only():
     assert ok.allowed and ok.detail["open_risk_usd"] == 900.0
     over = _admit(entry=20_000, stop=19_949.75, target=20_100, exposures=exposures)  # $100.50
     assert (over.allowed, over.reason) == (False, "daily_loss_budget")
-    assert over.detail["realized_loss_today_usd"] == 0.0
+    assert over.detail["gross_realized_loss_today_usd"] == 0.0
 
 
 def test_daily_budget_realized_loss_only():
-    ok = _admit(entry=20_000, stop=19_950, target=20_100, realized=-900.0)  # +$100 = $1,000
+    ok = _admit(entry=20_000, stop=19_950, target=20_100, realized=900.0)  # +$100 = $1,000
     assert ok.allowed and ok.detail["open_risk_usd"] == 0.0
-    over = _admit(entry=20_000, stop=19_950, target=20_100, realized=-900.01)
+    over = _admit(entry=20_000, stop=19_950, target=20_100, realized=900.01)
     assert (over.allowed, over.reason) == (False, "daily_loss_budget")
-    # A net winning day does not create extra budget beyond the limit.
-    assert _admit(entry=20_000, stop=19_950, target=20_100, realized=500.0).detail[
-        "realized_loss_today_usd"] == 0.0
+
+
+def _closed(net):
+    return {"candidate_key": f"c{net}", "strategy": "ema_pullback_trend", "setup": "ema_pullback_trend",
+            "market": "MES", "direction": "LONG", "entry": 6000.0, "stop": 5990.0, "target": 6022.0,
+            "risk_usd": 50.0, "status": lane.CLOSED, "client_order_id": f"x{net}",
+            "net_pnl_usd": net}
+
+
+def test_daily_budget_counts_gross_losses_so_wins_cannot_offset_them():
+    st = lane.empty_state(DAY)
+    for i, net in enumerate((600.0, -450.0, -500.0)):  # net day = -350
+        st["orders"][f"k{i}"] = dict(_closed(net), candidate_key=f"k{i}")
+    st["orders"]["rej"] = dict(_closed(-999.0), status=lane.REJECTED)  # never traded
+    assert lane.realized_gross_loss(st) == 950.0
+    # $950 of losses + $100 new risk = $1,050 > $1,000, although net P&L is only -$350.
+    res = _admit(entry=20_000, stop=19_950, target=20_100, realized=lane.realized_gross_loss(st))
+    assert (res.allowed, res.reason) == (False, "daily_loss_budget")
+    assert res.detail["gross_realized_loss_today_usd"] == 950.0
+    # Winners alone never create budget.
+    wins = lane.empty_state(DAY)
+    wins["orders"]["w"] = _closed(800.0)
+    assert lane.realized_gross_loss(wins) == 0.0
 
 
 def test_four_hr_risk_does_not_consume_lane_budget():
     exposures = _exp("MNQ", 1, lane_name="4hr", risk=200.0, status="position")
-    res = _admit(exposures=exposures, realized=-900.0)
+    res = _admit(exposures=exposures, realized=900.0)
     assert res.allowed and res.detail["open_risk_usd"] == 0.0
 
 
@@ -244,6 +238,7 @@ def test_entry_window_and_weekend():
     assert _admit(now=_utc(9, 29)).reason == "outside_entry_window"
     assert _admit(now=_utc(15, 45)).reason == "outside_entry_window"
     assert _admit(now=_utc(15, 44)).allowed
+    assert _admit(now=_utc(11, 5)).allowed
     saturday = datetime(2026, 11, 21, 17, 0, tzinfo=timezone.utc)
     assert _admit(now=saturday).reason == "outside_entry_window"
 
@@ -502,14 +497,6 @@ def test_cap_full_skips_and_journals_reason(rig):
     assert len(rig.acct.submits) == 3
     skips = [e for e in _events(rig) if e["event"] == "SKIP"]
     assert [s["skip_reason"] for s in skips] == ["market_cap_full"]
-
-
-def test_window_rule_end_to_end(rig):
-    cands = [_s22(entry=20_000.25 + i) for i in range(3)]
-    _bar(rig, 9, 45, cands)  # decision at 10:00 ET
-    assert len(rig.acct.submits) == 2
-    skip = [e for e in _events(rig) if e["event"] == "SKIP"][0]
-    assert skip["skip_reason"] == "mnq_slot_reserved_for_4hr"
 
 
 def test_four_hr_position_counts_toward_market_cap(rig):
@@ -771,207 +758,6 @@ def _lane_state_with(base, *, direction="LONG", status=lane.OPEN, market="MNQ"):
     lane.save_state(base, st)
 
 
-def test_four_hr_gate_tolerates_exactly_the_lane_position(tmp_path):
-    _lane_state_with(tmp_path)
-    broker = _GateBroker([{"netPos": 1, "contractId": 7}],
-                         [{"id": 502, "ordStatus": "Working"}, {"id": 503, "ordStatus": "Working"}])
-    assert runtime.four_hr_entry_gate(broker, tmp_path, "LONG")[0] is True
-    assert runtime.four_hr_entry_gate(broker, tmp_path, "SHORT", allow_yield=False) == (
-        False, "two_setup_opposite_direction_open")
-    foreign = _GateBroker([{"netPos": 1, "contractId": 7}],
-                          [{"id": 502, "ordStatus": "Working"}, {"id": 999, "ordStatus": "Working"}])
-    assert runtime.four_hr_entry_gate(foreign, tmp_path, "LONG")[0] is False
-    extra = _GateBroker([{"netPos": 2, "contractId": 7}], [])
-    assert runtime.four_hr_entry_gate(extra, tmp_path, "LONG")[0] is False
-
-
-def test_four_hr_gate_tolerates_an_unpolled_resting_fill(tmp_path):
-    """A resting lane entry that filled since the lane's last poll must not
-    block 4HR; a resting lane entry the other way still must."""
-    _lane_state_with(tmp_path, status=lane.RESTING)
-    unpolled_fill = _GateBroker([{"netPos": 1, "contractId": 7}],
-                                [{"id": 502, "ordStatus": "Working"}, {"id": 503, "ordStatus": "Working"}])
-    assert runtime.four_hr_entry_gate(unpolled_fill, tmp_path, "LONG")[0] is True
-    still_resting = _GateBroker([], [{"id": 501, "ordStatus": "Working"}])
-    assert runtime.four_hr_entry_gate(still_resting, tmp_path, "LONG")[0] is True
-    assert runtime.four_hr_entry_gate(still_resting, tmp_path, "SHORT", allow_yield=False) == (
-        False, "two_setup_opposite_direction_open")
-    too_many = _GateBroker([{"netPos": 2, "contractId": 7}], [])
-    assert runtime.four_hr_entry_gate(too_many, tmp_path, "LONG")[0] is False
-
-
-def test_four_hr_gate_blocks_on_unresolved_lane_submission(tmp_path):
-    _lane_state_with(tmp_path, status=lane.RECONCILE_REQUIRED)
-    broker = _GateBroker([], [])
-    assert runtime.four_hr_entry_gate(broker, tmp_path, "LONG") == (
-        False, "two_setup_submission_unresolved")
-
-
-def test_four_hr_core_gate_unchanged_without_lane_state(tmp_path):
-    from context import wide_stop_demo_runtime_core as core
-
-    isolated = tmp_path / core._ISOLATED_DEMO_SUBDIR
-    busy = _GateBroker([{"netPos": 1, "contractId": 7}], [])
-    assert core._account_entry_gate(busy, log_dir=isolated, direction="LONG") == (
-        False, "broker_account_not_flat")
-    assert core._account_entry_gate(busy) == (False, "broker_account_not_flat")
-    # With lane state, the same account is explained by the lane's MNQ long.
-    _lane_state_with(tmp_path)
-    explained = _GateBroker([{"netPos": 1, "contractId": 7}],
-                            [{"id": 502, "ordStatus": "Working"}, {"id": 503, "ordStatus": "Working"}])
-    assert core._account_entry_gate(explained, log_dir=isolated, direction="LONG")[0] is True
-    # Outside the isolated layout the lane is never consulted.
-    assert core._account_entry_gate(explained, log_dir=tmp_path, direction="LONG") == (
-        False, "broker_account_not_flat")
-
-
-# ───────────────────── 4HR priority: the lane steps aside ───────────────────
-
-
-def _lane_mnq(rig, *, direction="LONG", fill=True, poll=True):
-    stop = 19_950.0 if direction == "LONG" else 20_050.0
-    _bar(rig, 12, 0, [_s22(direction=direction, stop=stop)])
-    row = next(iter(_state(rig)["orders"].values()))
-    if fill:
-        rig.acct.fill_entry(row["order_ids"]["entry"], row["entry"])
-        if poll:
-            _bar(rig, 12, 15)
-            assert next(iter(_state(rig)["orders"].values()))["status"] == lane.OPEN
-    return row
-
-
-def _gate(rig, direction="SHORT", **kw):
-    return runtime.four_hr_entry_gate(rig.acct, rig.base, direction, cfg=rig.cfg,
-                                      lane_broker_factory=lambda: rig.acct, env=_env(), **kw)
-
-
-@pytest.fixture
-def no_sleep(monkeypatch):
-    monkeypatch.setattr(runtime, "_sleep", lambda s: None)
-
-
-def test_four_hr_short_makes_open_lane_long_close_first(rig, no_sleep):
-    row = _lane_mnq(rig)
-    rig.acct.close_price = 20_010.0
-    assert _gate(rig, "SHORT") == (True, "broker_account_explained_after_two_setup_yield")
-    ids = row["order_ids"]
-    # Its own stop + target are cancelled, then ONE 1-lot close: account flat on MNQ.
-    assert {ids["target"], ids["stop"]} <= set(rig.acct.cancels)
-    assert rig.acct.closes == [("MNQ", "LONG")]
-    assert rig.acct.net["MNQ"] == 0
-    after = next(iter(_state(rig)["orders"].values()))
-    assert after["status"] == lane.CLOSED
-    assert after["exit_reason"] == runtime.YIELD_REASON
-    assert after["valid_outcome"] is False  # not a normal win/loss
-    events = _events(rig)
-    outcome = [e for e in events if e["event"] == "OUTCOME"][-1]
-    assert outcome["exit_reason"] == runtime.YIELD_REASON and outcome["valid_outcome"] is False
-    yielded = [e for e in events if e["event"] == runtime.YIELD_REASON]
-    assert yielded and yielded[-1]["four_hr_direction"] == "SHORT"
-    assert yielded[-1]["evidence_class"] == lane.EVIDENCE_CLASS
-    # Realized P&L still counts toward the lane's own daily loss budget.
-    assert _state(rig)["realized_net_pnl"] == outcome["net_pnl_usd"]
-    alert = rig.alerts[-1]
-    assert "stepped aside for 4HR" in alert and "Buy 1 MNQ" in alert
-    assert "LONG" not in alert and "SHORT" not in alert
-
-
-def test_four_hr_cancels_resting_lane_entry_without_a_market_close(rig, no_sleep):
-    _lane_mnq(rig, fill=False)
-    assert _gate(rig, "SHORT")[0] is True
-    after = next(iter(_state(rig)["orders"].values()))
-    assert after["status"] == lane.CANCELLED
-    assert after["cancel_reason"] == runtime.YIELD_REASON
-    assert rig.acct.closes == []
-    assert [e["reason"] for e in _events(rig) if e["event"] == "NO_FILL"] == [runtime.YIELD_REASON]
-
-
-def test_four_hr_closes_a_resting_entry_that_filled_since_the_last_poll(rig, no_sleep):
-    _lane_mnq(rig, poll=False)
-    rig.acct.close_price = 19_990.0
-    assert _gate(rig, "SHORT")[0] is True
-    assert rig.acct.closes == [("MNQ", "LONG")]
-    after = next(iter(_state(rig)["orders"].values()))
-    assert after["status"] == lane.CLOSED and after["exit_reason"] == runtime.YIELD_REASON
-    assert [e["event"] for e in _events(rig)].count("FILL") == 1
-
-
-def test_lane_stop_already_hit_is_recorded_as_stop_not_as_yield(rig, no_sleep):
-    row = _lane_mnq(rig)
-    rig.acct.fill_child(row["order_ids"]["stop"], 19_950.0)  # not yet polled by the lane
-    assert _gate(rig, "SHORT")[0] is True
-    after = next(iter(_state(rig)["orders"].values()))
-    assert after["exit_reason"] == "STOP_HIT" and after["valid_outcome"] is True
-    assert rig.acct.closes == []
-
-
-def test_unconfirmed_close_blocks_four_hr_and_asks_for_a_manual_check(rig, no_sleep, monkeypatch):
-    _lane_mnq(rig)
-    monkeypatch.setattr(FakeAdapter, "close_at_market",
-                        lambda self, **kw: {"status": "unknown", "reason": "close_fill_unconfirmed"})
-    assert _gate(rig, "SHORT") == (False, "two_setup_yield_unconfirmed")
-    after = next(iter(_state(rig)["orders"].values()))
-    assert after["status"] == lane.RECONCILE_REQUIRED
-    assert any("manual check" in a for a in rig.alerts)
-    # Still unresolved on the next 4HR attempt: blocked, nothing else sent.
-    assert _gate(rig, "SHORT") == (False, "two_setup_submission_unresolved")
-
-
-def test_step_aside_that_cannot_send_its_close_keeps_the_stop_and_blocks_four_hr(rig, no_sleep):
-    row = _lane_mnq(rig)
-    rig.acct.preflight_refusal = "CONTRACT_IDENTITY_UNRESOLVED"
-    assert _gate(rig, "SHORT") == (False, "two_setup_yield_unconfirmed")
-    after = _row(rig)
-    assert after["status"] == lane.OPEN and rig.acct.cancels == []
-    assert rig.acct.orders[row["order_ids"]["stop"]]["status"] == "working"
-    assert any("its stop is still working" in a for a in rig.alerts)
-    # Not a manual-check state: the next 4HR attempt steps aside normally.
-    rig.acct.preflight_refusal = None
-    rig.acct.close_price = 20_010.0
-    assert _gate(rig, "SHORT") == (True, "broker_account_explained_after_two_setup_yield")
-    assert _row(rig)["status"] == lane.CLOSED
-
-
-def test_account_not_flat_after_step_aside_still_blocks_four_hr(rig, no_sleep):
-    _lane_mnq(rig)
-    rig.acct.close_price = 20_010.0
-    rig.acct.foreign_orders = {999}
-    ok, why = _gate(rig, "SHORT")
-    assert ok is False and why.startswith("two_setup_yield_account_unconfirmed:")
-
-
-def test_same_direction_and_other_market_are_left_alone(rig, no_sleep):
-    _lane_mnq(rig)
-    assert _gate(rig, "LONG") == (True, "broker_account_explained_by_two_setup_lane")
-    assert rig.acct.closes == []
-    assert next(iter(_state(rig)["orders"].values()))["status"] == lane.OPEN
-
-
-def test_mes_position_is_never_closed_for_four_hr(rig, no_sleep):
-    _bar(rig, 12, 0, [_s22(entry=6_000.25, stop=5_990.0, direction="LONG")], market="MES",
-         close=6_000.0)
-    row = next(iter(_state(rig)["orders"].values()))
-    rig.acct.fill_entry(row["order_ids"]["entry"], 6_000.25)
-    assert _gate(rig, "SHORT") == (True, "broker_account_explained_by_two_setup_lane")
-    assert rig.acct.closes == []
-
-
-def test_no_step_aside_when_four_hr_would_be_refused_anyway(rig, no_sleep):
-    _lane_mnq(rig)
-    assert _gate(rig, "SHORT", allow_yield=False) == (False, "two_setup_opposite_direction_open")
-    assert rig.acct.closes == [] and rig.acct.cancels == []
-
-
-def test_four_hr_gate_gives_up_when_lane_lock_is_held(tmp_path, monkeypatch):
-    _lane_state_with(tmp_path)
-    monkeypatch.setattr(runtime, "FOUR_HR_WAITS_FOR_LANE_SECONDS", 0.2)
-    broker = _GateBroker([{"netPos": 1, "contractId": 7}],
-                         [{"id": 502, "ordStatus": "Working"}, {"id": 503, "ordStatus": "Working"}])
-    with runtime._lane_lock(tmp_path):
-        assert runtime.four_hr_entry_gate(broker, tmp_path, "LONG") == (False, "two_setup_lane_busy")
-    assert runtime.four_hr_entry_gate(broker, tmp_path, "LONG")[0] is True
-
-
 def test_lane_gives_up_its_entry_when_four_hr_holds_the_collector_lock(rig, monkeypatch):
     import fcntl
 
@@ -999,41 +785,6 @@ def test_lane_gives_up_its_entry_when_four_hr_holds_the_collector_lock(rig, monk
     with collector._collector_lock(isolated):
         _bar(rig, 12, 30, [_s22(entry=20_006.0)])
     assert len(rig.acct.submits) == 1
-
-
-def test_four_hr_core_asks_lane_to_step_aside_only_when_its_slot_is_free(tmp_path, monkeypatch):
-    from context import wide_stop_demo_state as demo_state
-    import context.wide_stop_demo_runtime as demo
-    from tests import test_wide_stop_demo_runtime as fourhr
-
-    fourhr._demo_env(monkeypatch)
-    fourhr._patch_candidate(monkeypatch, fourhr.FOUR_HR)
-    seen = []
-
-    def fake_gate(broker, base, direction, **kw):
-        seen.append((Path(base), direction, kw.get("allow_yield"), kw.get("cfg") is not None))
-        return False, "test_gate"
-
-    monkeypatch.setattr(runtime, "four_hr_entry_gate", fake_gate)
-    for name, slots_full in (("free", False), ("full", True)):
-        base = tmp_path / name
-        lane.save_state(base, lane.empty_state(DAY))
-        if slots_full:
-            root = fourhr._root(base)
-            st = demo_state.load_state(root, fourhr.DAY)
-            for i in range(demo_state.MAX_FILLS_PER_DAY):
-                demo_state.reserve_slot(st, f"c-{i}", fourhr.FOUR_HR)
-                demo_state.confirm_slot(st, f"c-{i}", fourhr.FOUR_HR)
-            demo_state.save_state(root, st)
-        broker = fourhr._FakeBroker()
-        demo.process_demo_five_min_bar(
-            payload=fourhr._payload(), cfg=fourhr._cfg(), bars_5m=[], log_dir=base,
-            for_date=fourhr.DAY, broker_factory=lambda: broker,
-        )
-        assert broker.execute_calls == 0
-    # Slots full: 4HR is refused BEFORE the account gate, so the lane is never
-    # asked to step aside for an entry that cannot happen.
-    assert seen == [(tmp_path / "free", "LONG", True, True)]
 
 
 class _ResolveBroker(_GateBroker):
@@ -1070,7 +821,8 @@ def test_four_hr_child_id_resolution():
     assert open_broker.resolve_calls == 0
     recovered = dict(_four_hr_position(), broker_order_ids=None)
     assert runtime.resolve_four_hr_by_child_ids(open_broker, recovered) is None
-    assert open_broker.resolve_calls == 1  # falls back to the original resolver
+    # Fails closed: no contract-flat price match while the lane shares MNQ.
+    assert open_broker.resolve_calls == 0
 
 
 def test_four_hr_resolver_switches_only_when_lane_touched_mnq(tmp_path, monkeypatch):
@@ -1096,6 +848,382 @@ def test_four_hr_resolver_switches_only_when_lane_touched_mnq(tmp_path, monkeypa
     _lane_state_with(tmp_path, market="MNQ")
     shared = _ResolveBroker({12: "Filled"}, {12: 20_150.0})
     assert run(shared) == {"exit_reason": "TARGET_HIT"} and shared.resolve_calls == 0
+
+
+# ───────────────── 4HR flat window [09:30, 11:05) ET, bar-start clock ─────────
+
+
+def _at(day: date, hh: int, mm: int, ss: int = 0) -> datetime:
+    """ET wall clock on ``day`` -> aware UTC (real zone rules, DST-correct)."""
+    return datetime(day.year, day.month, day.day, hh, mm, ss, tzinfo=lane.ET).astimezone(timezone.utc)
+
+
+_MARKET_GEOMETRY = {
+    "MNQ": dict(entry=20_000.0, stop=19_950.0, target=20_100.0),
+    "MES": dict(entry=6000.0, stop=5990.0, target=6020.0),
+}
+
+
+@pytest.mark.parametrize("market", ["MES", "MNQ"])
+@pytest.mark.parametrize("clock,reason", [
+    ((9, 29, 59), "outside_entry_window"),
+    ((9, 30, 0), "four_hr_flat_window"),
+    ((10, 55, 0), "four_hr_flat_window"),
+    ((11, 4, 59), "four_hr_flat_window"),
+    ((11, 5, 0), "admitted"),
+])
+def test_flat_window_edges_on_both_markets(market, clock, reason):
+    res = _admit(market=market, now=_at(DAY, *clock), **_MARKET_GEOMETRY[market])
+    assert res.reason == reason
+    assert res.allowed is (reason == "admitted")
+
+
+def test_no_slot_reservation_full_cap_after_the_window():
+    # 2 lane MNQ already open at 11:05: the third is admitted (no reserved slot).
+    assert _admit(exposures=_exp("MNQ", 2), now=_at(DAY, 11, 5)).allowed
+    assert not hasattr(lane, "FOUR_HR_RESERVED_MNQ_SLOTS")
+
+
+def test_flat_window_covers_every_4hr_entry_bar_on_the_bar_start_clock():
+    """B3: the lane's window and 4HR's detection window share one basis (bar
+    START). Every 5m bar 4HR can enter on is inside the lane's flat window."""
+    from context import wide_stop_forward_collector as collector
+
+    assert lane.FLAT_WINDOW_START == collector._window_start(collector.FOUR_HR)
+    start = _at(DAY, 9, 0)
+    four_hr_bars = []
+    for i in range(36):  # 09:00 .. 11:55 in 5m steps
+        bar = start + timedelta(minutes=5 * i)
+        if collector._in_detection_window(collector.FOUR_HR, bar):
+            four_hr_bars.append(bar)
+            assert lane.in_flat_window(bar), bar
+    assert four_hr_bars[0] == _at(DAY, 9, 30) and four_hr_bars[-1] == _at(DAY, 10, 55)
+
+
+def test_lane_10_45_15m_bar_is_blocked_while_4hr_10_55_5m_bar_can_enter(rig):
+    """B3: the lane's 10:45 15m bar (closes 11:00) and 4HR's 10:55 5m bar
+    (closes 11:00) overlap in time. On the bar-start basis the lane's bar is in
+    the flat window, so nothing is placed while 4HR can still enter."""
+    from context import wide_stop_forward_collector as collector
+
+    lane_bar = _utc(10, 45)
+    four_hr_bar = _utc(10, 55)
+    assert collector._in_detection_window(collector.FOUR_HR, four_hr_bar)
+    assert lane.in_flat_window(lane_bar) and lane.in_flat_window(four_hr_bar)
+    for market in ("MNQ", "MES"):
+        geo = _MARKET_GEOMETRY[market]
+        cand = _s22(entry=geo["entry"] + 0.25, stop=geo["stop"])
+        _bar(rig, 10, 45, [cand], market=market, close=geo["entry"])
+    assert rig.acct.submits == []
+    assert [e["skip_reason"] for e in _events(rig)] == ["four_hr_flat_window"] * 2
+    # The 11:00 15m bar starts before 11:05: still flat. 11:15 is the first.
+    _bar(rig, 11, 0, [_s22(entry=20_001.25)])
+    assert rig.acct.submits == [] and _events(rig)[-1]["skip_reason"] == "four_hr_flat_window"
+    _bar(rig, 11, 15, [_s22(entry=20_002.25)])
+    assert len(rig.acct.submits) == 1
+
+
+def test_anything_still_held_when_a_flat_window_bar_starts_is_cancelled_and_closed(rig):
+    _bar(rig, 12, 0, [_s22(), _s22(entry=20_001.25)])
+    first, second = list(_state(rig)["orders"].values())
+    rig.acct.fill_entry(first["order_ids"]["entry"], 20_000.25)
+    rig.acct.close_price = 20_010.0
+    # A 5m bar that STARTS in the window (e.g. state carried over by a bad
+    # restart): the lane flattens itself on both lots.
+    _bar(rig, 10, 0, tf=5)
+    st = _state(rig)["orders"]
+    assert st[first["candidate_key"]]["status"] == lane.CLOSED
+    assert st[first["candidate_key"]]["exit_reason"] == "FLAT_WINDOW_CLOSE"
+    assert st[second["candidate_key"]]["status"] == lane.CANCELLED
+    assert st[second["candidate_key"]]["cancel_reason"] == "FLAT_WINDOW_UNFILLED"
+    assert rig.acct.net["MNQ"] == 0
+    assert not [o for o in rig.acct.orders.values() if o["status"] in {"working", "suspended"}]
+
+
+@pytest.mark.parametrize("day,offset_hours", [
+    (date(2026, 3, 9), 4),   # first weekday after DST starts (Sun 2026-03-08): EDT
+    (date(2026, 11, 2), 5),  # first weekday after DST ends (Sun 2026-11-01): EST
+])
+def test_flat_window_on_dst_transition_days(day, offset_hours):
+    def utc(hh, mm):
+        return datetime(day.year, day.month, day.day, hh + offset_hours, mm, tzinfo=timezone.utc)
+
+    assert utc(9, 30) == _at(day, 9, 30)  # the zone rules agree with the offset
+    assert _admit(now=utc(9, 30)).reason == "four_hr_flat_window"
+    assert _admit(now=utc(11, 0)).reason == "four_hr_flat_window"
+    assert _admit(now=utc(11, 5)).allowed
+    # The wrong offset would shift the window by an hour: 10:05 vs 11:05 ET.
+    wrong = utc(11, 5) - timedelta(hours=1 if offset_hours == 4 else -1)
+    assert _admit(now=wrong).allowed is (offset_hours == 5)
+    # The transition Sunday itself never trades.
+    sunday = day - timedelta(days=1)
+    assert _admit(now=_at(sunday, 12, 0)).reason == "outside_entry_window"
+
+
+# ───────────────── 4HR entry path = base (no lane hook) ───────────────────────
+
+
+def test_four_hr_entry_gate_is_the_base_gate():
+    import inspect
+
+    from context import wide_stop_demo_runtime_core as core
+
+    assert list(inspect.signature(core._account_entry_gate).parameters) == ["broker"]
+    assert "two_setup" not in inspect.getsource(core._account_entry_gate)
+    assert not hasattr(runtime, "four_hr_entry_gate")
+    assert "_account_entry_gate(broker)" in inspect.getsource(core.process_demo_five_min_bar)
+
+
+def test_four_hr_enters_through_the_base_gate_with_lane_state_present(tmp_path, monkeypatch):
+    import context.wide_stop_demo_runtime as demo
+    from tests import test_wide_stop_demo_runtime as fourhr
+
+    fourhr._demo_env(monkeypatch)
+    fourhr._patch_candidate(monkeypatch, fourhr.FOUR_HR)
+    # Lane state exists (it traded yesterday; everything closed): flat account.
+    st = lane.empty_state(fourhr.DAY - timedelta(days=1))
+    st["orders"]["old"] = dict(_closed(-50.0), market="MNQ", candidate_key="old")
+    lane.save_state(tmp_path, st)
+    before = lane.state_path(tmp_path).read_bytes()
+    broker = fourhr._FakeBroker()
+    demo.process_demo_five_min_bar(
+        payload=fourhr._payload(), cfg=fourhr._cfg(), bars_5m=[], log_dir=tmp_path,
+        for_date=fourhr.DAY, broker_factory=lambda: broker,
+    )
+    assert broker.execute_calls == 1
+    assert lane.state_path(tmp_path).read_bytes() == before  # 4HR never touches lane state
+    # Anything left on the account (e.g. a lane lot in reconcile) blocks 4HR
+    # exactly as the base gate always did: fail closed, no lane code involved.
+    other = tmp_path / "other"
+    lane.save_state(other, st)
+    busy = fourhr._FakeBroker(positions=[{"netPos": 1, "contractId": 7}])
+    demo.process_demo_five_min_bar(
+        payload=fourhr._payload(), cfg=fourhr._cfg(), bars_5m=[], log_dir=other,
+        for_date=fourhr.DAY, broker_factory=lambda: busy,
+    )
+    assert busy.execute_calls == 0
+
+
+def test_four_hr_flatten_during_the_window_touches_no_lane_order(rig, monkeypatch):
+    """B1: 4HR's flatten_position() liquidates the first open position and
+    cancels EVERY working order. The flat window guarantees the lane has
+    nothing on the account then, so a 4HR flatten touches no lane order or lot."""
+    from execution.tradovate_broker import Position, TradovateBroker, TradovateConfig
+
+    # Day 1: the lane trades and is flattened at EOD.
+    _bar(rig, 12, 0, [_s22(), _s22(entry=20_001.25)])
+    first = _row(rig)
+    rig.acct.fill_entry(first["order_ids"]["entry"], 20_000.25)
+    rig.acct.close_price = 20_010.0
+    _bar(rig, 15, 40, tf=5)
+    lane_ids = {oid for r in _state(rig)["orders"].values()
+                for oid in (r.get("order_ids") or {}).values() if oid is not None}
+    assert lane_ids
+    # Day 2, inside the window: lane signals are refused, nothing is placed.
+    day2 = DAY + timedelta(days=1)
+    for hh, mm in ((9, 30), (10, 0), (10, 45)):
+        start = _at(day2, hh, mm)
+        runtime.process_bar(cfg=rig.cfg, log_dir=rig.base, instrument="MNQ",
+                            bar_ts=start.isoformat(), bar_close=20_000.0, timeframe_minutes=15,
+                            shadow_candidates=[_s22(entry=20_000.25 + hh + mm)],
+                            broker_factory=lambda: rig.acct, now=start + timedelta(minutes=15))
+    assert len(rig.acct.submits) == 2  # only day 1's two
+    # 4HR enters at 10:05 (its own lot and bracket), then its naked-position /
+    # EOD path calls flatten_position on the shared account.
+    rig.acct.net["MNQ"] = rig.acct.net.get("MNQ", 0) + 1
+    four_hr_ids = {9001, 9002}
+    order_list = [{"id": oid, "accountId": 555, "ordStatus": "Working"} for oid in four_hr_ids]
+    order_list += [{"id": oid, "accountId": 555,
+                    "ordStatus": {"working": "Working", "suspended": "Working"}.get(o["status"],
+                                                                                   "Canceled")}
+                   for oid, o in rig.acct.orders.items()]
+    broker = TradovateBroker(config=TradovateConfig(expected_account_id=555))
+    broker._account_id = 555
+    posts = []
+    snapshots = iter([(True, Position(instrument="MNQ", direction="LONG", quantity=1,
+                                      entry_price=20_000.0, stop=19_900.0, target=20_150.0,
+                                      open=True))] + [(True, None)] * 10)
+    monkeypatch.setattr(broker, "_authenticate", lambda: True)
+    monkeypatch.setattr(broker, "get_position_snapshot", lambda: next(snapshots))
+    monkeypatch.setattr(broker, "_find_contract_id", lambda root: 4242)
+    monkeypatch.setattr(broker, "_get", lambda path: list(order_list) if path == "/order/list" else [])
+    monkeypatch.setattr(broker, "_post", lambda path, body, **kw: posts.append((path, body))
+                        or {"orderId": 7777})
+    monkeypatch.setattr(broker, "_entry_fill_price", lambda oid, root: 20_005.0)
+    out = broker.flatten_position()
+    assert out["flat_confirmed"] is True
+    cancelled = {body["orderId"] for path, body in posts if path == "/order/cancelorder"}
+    assert cancelled == four_hr_ids
+    assert not (cancelled & lane_ids)
+    liquidations = [body for path, body in posts if path == "/order/liquidateposition"]
+    assert len(liquidations) == 1
+    # The lane had no lot to lose: its state is all terminal, nothing in reconcile.
+    assert all(r["status"] in lane.TERMINAL_STATUSES for r in _state(rig)["orders"].values())
+
+
+# ───────────────── B2: a lane close first proves the lot is held ──────────────
+
+
+def test_eod_close_with_the_lot_gone_sends_nothing_and_asks_for_reconcile(rig):
+    row = _filled_lane_long(rig)
+    rig.acct.net["MNQ"] = 0  # someone closed it by hand; children still working
+    _bar(rig, 15, 40, tf=5)
+    after = _row(rig)
+    assert after["status"] == lane.RECONCILE_REQUIRED
+    assert "lot_not_held" in after["reconcile_reason"] and "nothing_sent" in after["reconcile_reason"]
+    assert rig.acct.cancels == [] and rig.acct.closes == []
+    assert rig.acct.orders[row["order_ids"]["stop"]]["status"] == "working"
+    assert any("manual check" in a for a in rig.alerts)
+    assert "RECONCILE_REQUIRED" in [e["event"] for e in _events(rig)]
+
+
+def test_lost_protection_close_with_the_lot_gone_sends_nothing(rig):
+    row = _filled_lane_long(rig)
+    _bar(rig, 12, 15)  # lane sees the fill
+    rig.acct.orders[row["order_ids"]["stop"]]["status"] = "canceled"
+    rig.acct.net["MNQ"] = 0
+    _bar(rig, 12, 30)
+    after = _row(rig)
+    assert after["status"] == lane.RECONCILE_REQUIRED
+    assert after["reconcile_reason"].startswith("protection_lost_lot_not_held")
+    assert rig.acct.cancels == [] and rig.acct.closes == []
+
+
+def test_lost_protection_close_with_the_lot_held_closes_one_lot(rig):
+    row = _filled_lane_long(rig)
+    _bar(rig, 12, 15)
+    rig.acct.orders[row["order_ids"]["stop"]]["status"] = "canceled"
+    rig.acct.close_price = 19_990.0
+    _bar(rig, 12, 30)
+    after = _row(rig)
+    assert after["status"] == lane.CLOSED and after["exit_reason"] == "PROTECTION_LOST"
+    assert after["valid_outcome"] is False and rig.acct.closes == [("MNQ", "LONG")]
+
+
+def _four_hr_long(rig):
+    path = lane.four_hr_state_path(rig.base)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({
+        "trading_date": DAY.isoformat(), "slots": {}, "pending": None, "seen": [],
+        "position": {"direction": "LONG", "entry": 20_000.0, "planned_entry": 20_000.0,
+                     "stop": 19_900.0, "broker_order_ids": {"entry": 1, "target": 2, "stop": 3}},
+    }))
+    rig.acct.foreign_orders = {2, 3}
+
+
+def test_lane_close_never_takes_4hrs_lot(rig):
+    _four_hr_long(rig)
+    rig.acct.net["MNQ"] = 1  # 4HR's lot
+    _filled_lane_long(rig)
+    assert rig.acct.net["MNQ"] == 2
+    rig.acct.net["MNQ"] = 1  # the lane's lot vanished; only 4HR's is left
+    _bar(rig, 15, 40, tf=5)
+    assert _row(rig)["status"] == lane.RECONCILE_REQUIRED
+    assert "lot_not_held" in _row(rig)["reconcile_reason"]
+    assert rig.acct.closes == [] and rig.acct.cancels == [] and rig.acct.net["MNQ"] == 1
+
+
+def test_lane_close_with_4hr_alongside_closes_only_the_lane_lot(rig):
+    _four_hr_long(rig)
+    rig.acct.net["MNQ"] = 1
+    _filled_lane_long(rig)
+    rig.acct.close_price = 20_010.0
+    _bar(rig, 15, 40, tf=5)
+    assert _row(rig)["status"] == lane.CLOSED
+    assert rig.acct.closes == [("MNQ", "LONG")] and rig.acct.net["MNQ"] == 1
+    assert "4hr=1" in _row(rig)["close_lot_check"]
+
+
+@pytest.mark.parametrize("net,why", [(-1, "lot_not_held"), (3, "lot_count_mismatch")])
+def test_lane_close_with_a_wrong_account_count_sends_nothing(rig, net, why):
+    _filled_lane_long(rig)
+    rig.acct.net["MNQ"] = net
+    _bar(rig, 15, 40, tf=5)
+    assert why in _row(rig)["reconcile_reason"]
+    assert rig.acct.closes == [] and rig.acct.cancels == []
+
+
+def test_lane_close_waits_under_the_4hr_lock_and_defers_when_busy(rig, monkeypatch):
+    import contextlib
+
+    _filled_lane_long(rig)
+    held = {"now": False, "seen": []}
+
+    @contextlib.contextmanager
+    def lock(base):
+        held["now"] = True
+        try:
+            yield
+        finally:
+            held["now"] = False
+
+    orig_state, orig_close = FakeAdapter.account_state, FakeAdapter.close_at_market
+    monkeypatch.setattr(FakeAdapter, "account_state",
+                        lambda self: held["seen"].append(("read", held["now"])) or orig_state(self))
+    monkeypatch.setattr(FakeAdapter, "close_at_market",
+                        lambda self, **kw: held["seen"].append(("close", held["now"]))
+                        or orig_close(self, **kw))
+    monkeypatch.setattr(runtime, "_four_hr_lock", lock)
+    rig.acct.close_price = 20_010.0
+    _bar(rig, 15, 40, tf=5)
+    assert ("read", True) in held["seen"] and ("close", True) in held["seen"]
+    assert all(flag for _, flag in held["seen"] if _ == "close")
+    assert _row(rig)["status"] == lane.CLOSED
+
+
+def test_lane_close_defers_when_4hr_lock_busy_or_account_unreadable(rig, monkeypatch):
+    row = _filled_lane_long(rig)
+    real_lock = runtime._four_hr_lock
+
+    def busy(base):
+        raise runtime.LockBusy("held")
+
+    monkeypatch.setattr(runtime, "_four_hr_lock", busy)
+    _bar(rig, 15, 40, tf=5)
+    assert _row(rig)["status"] == lane.OPEN
+    assert rig.acct.cancels == [] and rig.acct.closes == []
+    assert _events(rig)[-1]["detail"] == "four_hr_lock_busy"
+    monkeypatch.setattr(runtime, "_four_hr_lock", real_lock)
+
+    def unreadable(self):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(FakeAdapter, "account_state", unreadable)
+    _bar(rig, 15, 45, tf=5)
+    assert _row(rig)["status"] == lane.OPEN
+    assert rig.acct.orders[row["order_ids"]["stop"]]["status"] == "working"
+    assert _events(rig)[-1]["detail"].startswith("account_state_unreadable")
+
+
+# ───────────────── M1: 4HR resolve hook fails closed ──────────────────────────
+
+
+@pytest.mark.parametrize("broken", ["state_check", "mnq_check", "child_ids"])
+def test_four_hr_resolve_hook_fails_closed(tmp_path, monkeypatch, broken):
+    from context import wide_stop_demo_runtime_core as core
+
+    isolated = tmp_path / core._ISOLATED_DEMO_SUBDIR
+    _lane_state_with(tmp_path, market="MNQ")
+
+    def boom(*a, **k):
+        raise RuntimeError("broken")
+
+    target = {"state_check": (core, "_two_setup_state_exists"),
+              "mnq_check": (runtime, "four_hr_should_resolve_by_ids"),
+              "child_ids": (runtime, "resolve_four_hr_by_child_ids")}[broken]
+    monkeypatch.setattr(*target, boom)
+    broker = _ResolveBroker({12: "Filled"}, {12: 20_150.0})
+    assert core._two_setup_aware_resolve(broker, _four_hr_position(), isolated) is None
+    assert broker.resolve_calls == 0  # never a contract-flat guess
+
+
+def test_four_hr_resolve_hook_is_base_without_lane_state(tmp_path):
+    from context import wide_stop_demo_runtime_core as core
+
+    broker = _ResolveBroker({12: "Filled"}, {12: 20_150.0})
+    assert core._two_setup_aware_resolve(broker, _four_hr_position(),
+                                         tmp_path / core._ISOLATED_DEMO_SUBDIR) is None
+    assert broker.resolve_calls == 1
 
 
 # ─────────────────────────────── real adapter ───────────────────────────────
