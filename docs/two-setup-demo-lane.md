@@ -1,6 +1,6 @@
 # Two-setup Tradovate DEMO lane (MES/MNQ)
 
-**Status:** IMPLEMENTED in PR #1294 (draft, not merged, not deployed). Disabled by default.
+**Status:** IMPLEMENTED. PR #1294 merged into `main` at `a84d433` on 2026-11-19 (code head `21bd34e`). **Not deployed.** Disabled by default.
 **Code:** `context/two_setup_demo_lane.py` (policy, limits, state), `context/two_setup_demo_runtime.py` (broker envelope).
 **Tests:** `tests/test_two_setup_demo_lane.py`.
 **Evidence authority:** none. This lane is an execution route for demo evidence. It grants no promotion path and changes no verdict in `docs/strategy-rules/Strategy_Inventory.md`.
@@ -109,4 +109,4 @@ Real Tradovate acceptance of the OSO body, the 1-lot close, the restore stop and
 
 ## Before any deploy
 
-Independent Futures re-review, a prereg with fixed thresholds, evidence, a staged rollback, and an explicit operator GO. Merging this PR does not arm the lane.
+A prereg with fixed thresholds, evidence, a staged rollback, and an explicit operator GO. A round-3 independent re-review of `21bd34e` (after AFS-0784) is not recorded on the PR (UNVERIFIED). Being merged does not arm the lane; it stays off until the operator sets both flags on the box.
