@@ -287,6 +287,30 @@ def record_five_min(payload, log_dir: str, for_date=None) -> dict:
         timeframe="5m",
         for_date=for_date,
     )
+    # Two-setup DEMO lane: manage-only on 5M bars (fill/exit tracking and the
+    # 15:45 ET close of its own orders). Never admits a new entry here. Returns
+    # before any file I/O when the lane is disabled and has never written state.
+    if _root(payload.ticker) in {"MES", "MNQ"}:
+        try:
+            from context import two_setup_demo_runtime as _two_setup
+
+            _cfg = None
+            if _two_setup.lane.state_path(log_dir).exists():
+                from config.settings import load_config
+
+                _cfg = load_config()
+                _two_setup.process_bar(
+                    cfg=_cfg,
+                    log_dir=log_dir,
+                    instrument=_root(payload.ticker),
+                    bar_ts=str(payload.timestamp),
+                    bar_close=float(payload.close),
+                    timeframe_minutes=FIVE_MIN_MINUTES,
+                    shadow_candidates=None,
+                )
+        except Exception:  # noqa: BLE001 — the lane must never break 5m ingestion
+            logger.warning("two-setup demo lane manage failed closed", exc_info=True)
+
     if (
         _root(payload.ticker) == "MNQ"
         and os.getenv("WIDE_STOP_LEDGER_MODE", "observe_only").strip().lower()

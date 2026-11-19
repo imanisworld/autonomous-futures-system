@@ -121,6 +121,30 @@ def _journal_block(
     return audit
 
 
+#: Must equal ``context.wide_stop_demo_runtime.DEMO_LOG_SUBDIR`` (test-pinned;
+#: not imported here because that module imports this one).
+_ISOLATED_DEMO_SUBDIR = "tradovate_demo_evidence"
+
+
+def _two_setup_base(log_dir) -> Optional[Path]:
+    """Base log dir of the two-setup demo lane, or None outside the isolated
+    production layout (unit tests calling the core directly keep the
+    original single-owner behaviour)."""
+    if log_dir is None:
+        return None
+    path = Path(log_dir)
+    return path.parent if path.name == _ISOLATED_DEMO_SUBDIR else None
+
+
+def _two_setup_state_exists(log_dir) -> Optional[Path]:
+    base = _two_setup_base(log_dir)
+    if base is None:
+        return None
+    from context import two_setup_demo_lane as two_setup
+
+    return base if two_setup.state_path(base).exists() else None
+
+
 def _account_entry_gate(broker) -> tuple[bool, str]:
     """Conservatively require the visible Tradovate account to be flat/clean."""
     try:
@@ -436,6 +460,44 @@ def _eod_exclusive_gate(broker, position: dict[str, Any]) -> tuple[bool, str]:
     return True, "eod_account_exclusive"
 
 
+def _two_setup_aware_resolve(broker, position: dict[str, Any], log_dir):
+    """4HR exit resolution, aware of the two-setup demo lane. FAILS CLOSED.
+
+    Without two-setup state on this box: the original ``broker.resolve_position()``
+    call, unchanged. With it: if the lane touched MNQ today, "contract flat" no
+    longer means "4HR closed" and lane fills could be price-matched as 4HR's,
+    so 4HR resolves from its OWN stop/target child ids only. Any error in the
+    lane-aware part (state check, import, broker read) returns None — the 4HR
+    position is treated as still open/unresolved this bar, never resolved from
+    a contract-flat guess. The 4HR EOD path (quantity + exclusivity checks)
+    still runs on a None.
+    """
+    try:
+        two_setup_base = _two_setup_state_exists(log_dir)
+    except Exception:  # noqa: BLE001 — cannot prove the lane is absent
+        logger.exception("two-setup state check failed; 4HR resolve fails closed")
+        return None
+    if two_setup_base is None:
+        return broker.resolve_position()
+    try:
+        from context.two_setup_demo_runtime import (
+            four_hr_should_resolve_by_ids,
+            resolve_four_hr_by_child_ids,
+        )
+
+        use_ids = four_hr_should_resolve_by_ids(two_setup_base)
+    except Exception:  # noqa: BLE001 — cannot prove the lane left MNQ alone
+        logger.exception("two-setup MNQ check failed; 4HR resolve fails closed (unresolved)")
+        return None
+    if not use_ids:
+        return broker.resolve_position()
+    try:
+        return resolve_four_hr_by_child_ids(broker, position)
+    except Exception:  # noqa: BLE001 — never resolve 4HR from a guess
+        logger.exception("two-setup-aware 4HR resolve failed; fails closed (unresolved)")
+        return None
+
+
 def _resolve_position(
     *, cfg, log_dir, for_date, state, payload, broker_factory: Callable[[], Any]
 ) -> Optional[dict[str, Any]]:
@@ -449,7 +511,7 @@ def _resolve_position(
     if getattr(broker, "is_live", True):
         raise ValueError("wide-stop demo resolver refuses a live broker")
     _restore_broker(position, broker)
-    fill = broker.resolve_position()
+    fill = _two_setup_aware_resolve(broker, position, log_dir)
     current_ts = _parse_dt(str(payload.timestamp))
     fallback = False
     if fill is None and current_ts is not None and (
