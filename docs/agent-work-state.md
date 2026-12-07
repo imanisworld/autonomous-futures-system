@@ -1,6 +1,24 @@
 # Agent Work State
 
-## START HERE — 2026-11-11 docs-only current-state refresh
+## START HERE — 2026-12-07 AFS-0815 Trend R3 evidence integrity
+
+Source only. Do not merge, deploy, restart, score holdout, or activate Trend R3. `VARIANTS_START` stays None.
+
+| Item | State |
+|---|---|
+| **Branch** | `cursor/trend-r3-evidence-integrity-45e4` |
+| **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba` |
+| **Scope** | `research/trend_r3_forward/trend_variants_shadow.py` and `tests/test_trend_variants_shadow.py`. The five frozen R3 files are unchanged. No strategy parameter, threshold, cap, hash, or activation change. |
+| **Shim** | Missing `daily_r3.csv` / `daily_shadow.csv` become empty frames only after `enable_missing_csv_shim_for_tests()`. Import and `build_frames()` do not enable it. |
+| **Forward data** | Missing, stale, inconsistent, or incomplete forward discovery exits 1 with `NO_DATA`. There is no freshness gap: the newest retained session must be the previous Sunday–Thursday session before the run date. Historical-only data is `MISSING_FORWARD`. |
+| **Kill books** | `_truncate` rebuilds state from the kill-day bar. A killed arm does not keep a later signal, entry, price, or pending action, and it does not invent a fill. Closed nets and the open mark use `marked_equity`. |
+| **Activation** | Still blocked. `main()` prints `NOT_ACTIVATED` and writes nothing. A future start date would be the last ineligible session. The first eligible entry is the open after the first signal bar strictly after that date. |
+| **Lookahead** | Frozen `trend_shadow.py` lines 21–22 were not edited and holdout was not scored. Synthetic impact is in the PR. Real discovery CSVs are not in this repo, so the market frequency is UNVERIFIED. |
+| **JSONL** | A malformed line or a key stored twice raises `ValueError` and appends nothing. |
+| **Tests** | `/tmp/afs-venv/bin/python -m pytest -q` (Python 3.13, `requirements.lock`): 9466 passed, 8 skipped, 0 failed, 8 warnings. The warnings are existing anyio, Starlette, and push-relay deprecations. |
+| **NEXT** | Independent review of the exact head SHA. Do not merge, deploy, or set `VARIANTS_START`. |
+
+## Previous — 2026-11-11 docs-only current-state refresh
 
 Docs only. No code, config, ledger, or execution change. Do not deploy from this note. Do not rerun or re-score a slice. Do not edit #1262 or #1260.
 

@@ -4,6 +4,10 @@ This module logs hypothetical positions. It does not place orders, talk to a
 broker, or enable a schedule. Activation is a separate operator step: leave
 ``VARIANTS_START`` unset and the driver writes nothing.
 
+``VARIANTS_START`` stays None. A future start date would be the last ineligible
+session, not an entry. The first signal bar is the first bar strictly after
+that session, and the first eligible entry is the following open.
+
 The frozen files ``trend_shadow.py``, ``shadow_daily.py``,
 ``FROZEN_RULES_R3.md``, ``va_predict.py``, and ``vc_predict.py`` are imported
 or hashed only. They are not edited here. V-C uses ``trend_shadow.cont()``
@@ -43,8 +47,9 @@ _HERE = Path(__file__).resolve().parent
 
 # post-hoc, loss-motivated proposals; QA AFS-0479; do not tune
 # Alpha amendment REV5 / QA AFS-0484; do not tune.
-# VARIANTS_START stays None until a separate activation sets the first
-# session after merge. None means the driver does not track and no schedule runs.
+# VARIANTS_START stays None. Activation is blocked: the driver prints
+# NOT_ACTIVATED and writes nothing. A future start date is the last ineligible
+# session, not an entry. The first eligible entry is the following open.
 VARIANTS_START = None
 CAP_USD = 300.0
 KILL_MAX_DD = 10_400.0
@@ -77,13 +82,38 @@ R3_LOG_NAME = "shadow_log.jsonl"
 _ET = ZoneInfo("America/New_York")
 
 
-def _load_trend_shadow():
-    """Load frozen ``trend_shadow`` so ``cont`` and ``run`` stay byte-identical.
+_MISSING_CSV_SHIM_FOR_TESTS = False
+_DISCOVERY_COLUMNS = ("ts", "tk", "root", "o", "h", "l", "c", "v")
+_DISCOVERY_ROOTS = ("MNQ", "MES", "M2K", "MGC", "MCL")
+_SEAM = pd.Timestamp("2025-11-01")
+_SESSION_WEEKDAYS = (6, 0, 1, 2, 3)
+trend_shadow = None
+cont = None
+run = None
 
-    The frozen module reads two discovery CSVs at import. When those files are
-    absent (repository tests), an empty frame lets the callables load. When the
-    CSVs exist, the frozen read is unchanged.
+
+class DiscoveryError(ValueError):
+    """Forward discovery data cannot be used. ``reason`` starts with a token."""
+
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
+def enable_missing_csv_shim_for_tests():
+    """Allow empty discovery frames only for an explicit test load.
+
+    The shim does nothing once ``trend_shadow`` has been loaded, and it is
+    never enabled by import or by ``build_frames``.
     """
+    global _MISSING_CSV_SHIM_FOR_TESTS
+    if trend_shadow is not None:
+        raise RuntimeError("missing-CSV shim must be enabled before trend_shadow is loaded")
+    _MISSING_CSV_SHIM_FOR_TESTS = True
+
+
+def _execute_trend_shadow(*, allow_missing_csv):
+    """Load frozen ``trend_shadow`` so ``cont`` and ``run`` stay byte-identical."""
     path = _HERE / "trend_shadow.py"
     spec = importlib.util.spec_from_file_location("trend_shadow", path)
     if spec is None or spec.loader is None:
@@ -93,8 +123,12 @@ def _load_trend_shadow():
 
     def _read_csv(csv_path, *args, **kwargs):
         target = Path(csv_path)
-        if target.name in {"daily_r3.csv", "daily_shadow.csv"} and not target.exists():
-            return pd.DataFrame(columns=["ts", "tk", "root", "o", "h", "l", "c", "v"])
+        if (
+            allow_missing_csv
+            and target.name in {"daily_r3.csv", "daily_shadow.csv"}
+            and not target.exists()
+        ):
+            return pd.DataFrame(columns=list(_DISCOVERY_COLUMNS))
         return real_read_csv(csv_path, *args, **kwargs)
 
     pd.read_csv = _read_csv
@@ -109,9 +143,22 @@ def _load_trend_shadow():
     return module
 
 
-trend_shadow = _load_trend_shadow()
-cont = trend_shadow.cont
-run = trend_shadow.run
+def load_frozen_trend_shadow():
+    """Load the frozen module. Missing CSVs raise unless a test opted in."""
+    global trend_shadow, cont, run
+    if trend_shadow is not None:
+        return trend_shadow
+    module = _execute_trend_shadow(allow_missing_csv=_MISSING_CSV_SHIM_FOR_TESTS)
+    trend_shadow = module
+    cont = module.cont
+    run = module.run
+    return module
+
+
+def _ensure_trend_shadow():
+    if trend_shadow is None:
+        load_frozen_trend_shadow()
+    return trend_shadow
 
 
 def verify_frozen_hashes(expected=None):
@@ -133,7 +180,7 @@ def verify_frozen_hashes(expected=None):
 
 
 def cap_points(root):
-    point_value, _tick = trend_shadow.SPEC[root]
+    point_value, _tick = _ensure_trend_shadow().SPEC[root]
     return CAP_USD / point_value
 
 
@@ -227,10 +274,11 @@ def run_arm(frame, root, arm, start=None):
     """One instrument, fresh start, no inherited position.
 
     Bar i acts at that bar's open using the active sign and ATR from bar i-1.
-    When ``start`` is set, the first signal bar is the first bar after
-    ``start``, and the first entry is the following open. The position begins
-    flat. Pre-start bars warm the 100-bar sign and ATR20 only.
+    When ``start`` is set, the first signal bar is the first bar strictly after
+    ``start``, and the first eligible entry is the following open. The position
+    begins flat. Pre-start bars warm the 100-bar sign and ATR20 only.
     """
+    _ensure_trend_shadow()
     series = prepare_frame(frame)
     point_value, tick = trend_shadow.SPEC[root]
     slippage = 2 * tick
@@ -334,15 +382,22 @@ def run_arm(frame, root, arm, start=None):
         mark = 0.0
         if pos:
             mark = _liquidation(pos, row.c, entry["px"], entry["rolls"], slippage, point_value)
-        bars.append(
-            dict(
-                date=label,
-                mark=mark,
-                pos=pos,
-                stopped_sig=int(stopped_sig),
-                entry=None if not pos else str(entry["d"].date()),
-            )
+        signal_on_bar = active.iloc[i]
+        signal_today_i = None if pd.isna(signal_on_bar) else int(signal_on_bar)
+        bar = dict(
+            date=label,
+            mark=mark,
+            pos=pos,
+            stopped_sig=int(stopped_sig),
+            entry=None if not pos else str(entry["d"].date()),
+            tk=row.tk,
+            close_raw=float(row.rc),
+            signal_today=signal_today_i,
         )
+        if pos:
+            bar["entry_raw"] = entry["raw"]
+            bar["entry_tk"] = entry["tk"]
+        bars.append(bar)
 
     last_i = len(index) - 1
     last = series.iloc[last_i]
@@ -365,35 +420,187 @@ def run_arm(frame, root, arm, start=None):
             inherited=False,
             mark_net=round(float(bars[-1]["mark"]) if bars else 0.0, 2),
         )
-    sign_now = state["signal_today"]
-    if pos and sign_now == -pos:
-        state["pending_next_open"] = f"flip to {sign_now:+d}"
-    elif not pos and sign_now not in (0, None) and sign_now != stopped_sig:
-        state["pending_next_open"] = f"enter {sign_now:+d}"
+    state["pending_next_open"] = _pending_action(pos, state["signal_today"], int(stopped_sig))
     return dict(trades=trades, events=events, bars=bars, stops=stops, state=state)
+
+
+def _pending_action(pos, signal_today, stopped_sig):
+    if pos and signal_today == -pos:
+        return f"flip to {signal_today:+d}"
+    if not pos and signal_today not in (0, None) and signal_today != stopped_sig:
+        return f"enter {signal_today:+d}"
+    return None
 
 
 def control_fresh_trades(frame, root):
     """Frozen ``run()`` trades. A fresh series has no inherited position."""
+    _ensure_trend_shadow()
     prepared = prepare_frame(frame)
     trades, _events, _state = run(prepared, root)
     return trades
 
 
-def build_frames():
-    """Continuous series via frozen ``cont()``. Empty discovery data fails closed."""
-    frames = {}
-    for root in trend_shadow.SPEC:
-        try:
-            series = cont(root)
-        except Exception as exc:
-            print(f"NO_DATA {root} {exc}")
-            sys.exit(1)
-        if series is None or len(series) == 0:
-            print(f"NO_DATA {root}")
-            sys.exit(1)
-        frames[root] = series
-    return frames
+def _et_today():
+    return pd.Timestamp(datetime.now(_ET).date())
+
+
+def discovery_csv_paths(cwd=None):
+    """Paths the frozen loader reads, relative to the process working directory."""
+    root = Path.cwd() if cwd is None else Path(cwd)
+    return root.parent / "daily_r3.csv", root / "data" / "daily_shadow.csv"
+
+
+def _previous_session(day):
+    cursor = pd.Timestamp(day).normalize() - pd.Timedelta(days=1)
+    while cursor.weekday() not in _SESSION_WEEKDAYS:
+        cursor -= pd.Timedelta(days=1)
+    return cursor
+
+
+def _next_session(day):
+    cursor = pd.Timestamp(day).normalize() + pd.Timedelta(days=1)
+    while cursor.weekday() not in _SESSION_WEEKDAYS:
+        cursor += pd.Timedelta(days=1)
+    return cursor
+
+
+def _read_discovery_csv(path):
+    try:
+        frame = pd.read_csv(path)
+    except Exception as exc:
+        raise DiscoveryError(f"INCOMPLETE unreadable {path.name}") from exc
+    missing = [column for column in _DISCOVERY_COLUMNS if column not in frame.columns]
+    if missing or frame.empty:
+        raise DiscoveryError(f"INCOMPLETE {path.name}")
+    if frame.loc[:, list(_DISCOVERY_COLUMNS)].isna().any().any():
+        raise DiscoveryError(f"INCOMPLETE null field {path.name}")
+    try:
+        dates = pd.to_datetime(frame["ts"], unit="ns").dt.normalize()
+    except Exception as exc:
+        raise DiscoveryError(f"INCOMPLETE bad timestamps {path.name}") from exc
+    out = frame.copy()
+    out["date"] = dates
+    keys = list(zip(out["tk"].astype(str), out["date"]))
+    if len(keys) != len(set(keys)):
+        raise DiscoveryError(f"INCONSISTENT duplicate tk/date {path.name}")
+    return out
+
+
+def validate_forward_discovery(historical, forward, run_date):
+    """Reject missing, stale, inconsistent, or incomplete forward discovery data.
+
+    The newest retained session must be the previous session before ``run_date``.
+    There is no allowed freshness gap. A bar labeled ``run_date`` is the
+    incomplete session the frozen loader drops; it does not stand in for a
+    missing completed session. Friday and Saturday are not session labels.
+    """
+    historical_path = Path(historical)
+    forward_path = Path(forward)
+    if not forward_path.is_file():
+        raise DiscoveryError("MISSING_FORWARD")
+    if not historical_path.is_file():
+        raise DiscoveryError("MISSING_HISTORICAL")
+    old = _read_discovery_csv(historical_path)
+    new = _read_discovery_csv(forward_path)
+    if (old["date"] >= _SEAM).any():
+        raise DiscoveryError("INCONSISTENT historical row on or after 2025-11-01")
+    if (new["date"] < _SEAM).any():
+        raise DiscoveryError("INCONSISTENT forward row before 2025-11-01")
+    run_ts = pd.Timestamp(run_date).normalize()
+    if (new["date"] > run_ts).any():
+        raise DiscoveryError("INCONSISTENT forward row after run date")
+    retained = new[new["date"] < run_ts]
+    expected_last = _previous_session(run_ts)
+    by_root = {}
+    for root in _DISCOVERY_ROOTS:
+        dates = sorted(set(retained.loc[retained["root"] == root, "date"]))
+        if not dates:
+            raise DiscoveryError(f"INCOMPLETE no forward rows {root}")
+        by_root[root] = dates
+    if len({tuple(dates) for dates in by_root.values()}) != 1:
+        raise DiscoveryError("INCONSISTENT forward dates differ by root")
+    dates = next(iter(by_root.values()))
+    if dates[-1] != expected_last:
+        raise DiscoveryError(
+            f"STALE newest {pd.Timestamp(dates[-1]).date()} expected {expected_last.date()}"
+        )
+    span = []
+    cursor = pd.Timestamp(dates[0])
+    last = pd.Timestamp(dates[-1])
+    while cursor <= last:
+        if cursor.weekday() in _SESSION_WEEKDAYS:
+            span.append(cursor)
+        cursor += pd.Timedelta(days=1)
+    if list(dates) != span:
+        raise DiscoveryError("INCOMPLETE forward session gap")
+    if _next_session(old["date"].max()) != pd.Timestamp(dates[0]):
+        raise DiscoveryError("INCOMPLETE seam gap between historical and forward")
+    return None
+
+
+def build_frames(run_date=None):
+    """Continuous series via frozen ``cont()``. Bad forward data fails closed.
+
+    The missing-CSV test shim is not used here. A missing forward file is
+    rejected even when historical rows exist.
+    """
+    historical, forward = discovery_csv_paths()
+    when = _et_today() if run_date is None else pd.Timestamp(run_date).normalize()
+    try:
+        validate_forward_discovery(historical, forward, when)
+    except DiscoveryError as exc:
+        print(f"NO_DATA {exc.reason}")
+        sys.exit(1)
+    previous = sys.modules.get("trend_shadow")
+    try:
+        module = _execute_trend_shadow(allow_missing_csv=False)
+    except FileNotFoundError:
+        print("NO_DATA MISSING_FORWARD")
+        sys.exit(1)
+    try:
+        frames = {}
+        for root in module.SPEC:
+            try:
+                series = module.cont(root)
+            except Exception as exc:
+                print(f"NO_DATA {root} {exc}")
+                sys.exit(1)
+            if series is None or len(series) == 0:
+                print(f"NO_DATA {root}")
+                sys.exit(1)
+            frames[root] = series
+        return frames
+    finally:
+        if previous is not None:
+            sys.modules["trend_shadow"] = previous
+
+
+def marked_equity(bars_by_root, trades_by_root, on_date):
+    """Closed-trade net plus open marks as of ``on_date``.
+
+    A trade counts only when both its entry and its exit are on or before
+    ``on_date``. The mark is the open liquidation on the latest bar on or
+    before ``on_date``. An open position is not given a closing fill, and a
+    closed trade is not also left in the mark: the engine records a zero mark
+    on the bar that closes it.
+    """
+    limit = pd.Timestamp(on_date)
+    closed = 0.0
+    n_closed = 0
+    for rows in trades_by_root.values():
+        for trade in rows:
+            if pd.Timestamp(trade["exit"]) <= limit and pd.Timestamp(trade["entry"]) <= limit:
+                closed += float(trade["net"])
+                n_closed += 1
+    latest = {root: 0.0 for root in bars_by_root}
+    for root, rows in bars_by_root.items():
+        chosen = None
+        for bar in rows:
+            stamp = pd.Timestamp(bar["date"])
+            if stamp <= limit and (chosen is None or stamp >= chosen):
+                chosen = stamp
+                latest[root] = float(bar["mark"])
+    return closed, n_closed, closed + sum(latest.values())
 
 
 def scan_kills(bars_by_root, trades_by_root, start):
@@ -405,28 +612,12 @@ def scan_kills(bars_by_root, trades_by_root, start):
             for bar in rows
         }
     )
-    latest = {root: 0.0 for root in bars_by_root}
-    marks_on = {}
-    for root, rows in bars_by_root.items():
-        for bar in rows:
-            marks_on.setdefault(pd.Timestamp(bar["date"]), []).append((root, bar["mark"]))
-    closed_on = {}
-    for rows in trades_by_root.values():
-        for trade in rows:
-            closed_on.setdefault(pd.Timestamp(trade["exit"]), []).append(trade["net"])
-    cumulative = 0.0
-    n_closed = 0
     peak = 0.0
     max_dd = 0.0
     start_ts = None if start is None else pd.Timestamp(start)
     horizon = None if start_ts is None else start_ts + pd.Timedelta(weeks=KILL_WEEKS)
     for label in dates:
-        for net in closed_on.get(label, []):
-            cumulative += net
-            n_closed += 1
-        for root, mark in marks_on.get(label, []):
-            latest[root] = mark
-        equity = cumulative + sum(latest.values())
+        cumulative, n_closed, equity = marked_equity(bars_by_root, trades_by_root, label)
         peak = max(peak, equity)
         max_dd = max(max_dd, peak - equity)
         reasons = []
@@ -439,6 +630,29 @@ def scan_kills(bars_by_root, trades_by_root, start):
         if reasons:
             return label, "+".join(reasons)
     return None, None
+
+
+def _state_at_bar(root, bar):
+    """Kill-day book. Pending actions are cleared; no later fill is invented."""
+    state = dict(
+        root=root,
+        last_bar=str(pd.Timestamp(bar["date"]).date()),
+        tk=bar["tk"],
+        close_raw=float(bar["close_raw"]),
+        signal_today=bar["signal_today"],
+        pos=int(bar["pos"]),
+        stopped_sig=int(bar["stopped_sig"]),
+        pending_next_open=None,
+    )
+    if bar["pos"]:
+        state.update(
+            entry=bar["entry"],
+            entry_raw=bar["entry_raw"],
+            entry_tk=bar["entry_tk"],
+            inherited=False,
+            mark_net=round(float(bar["mark"]), 2),
+        )
+    return state
 
 
 def _truncate(result, kill_date):
@@ -455,14 +669,21 @@ def _truncate(result, kill_date):
     events = [event for event in result["events"] if kept(event["date"])]
     bars = [bar for bar in result["bars"] if kept(bar["date"])]
     stops = [row for row in result["stops"] if kept(row["date"])]
-    state = dict(result["state"])
+    root = result["state"].get("root")
     if bars:
-        last = bars[-1]
-        state["pos"] = last["pos"]
-        state["last_bar"] = str(pd.Timestamp(last["date"]).date())
-        state["mark_net"] = round(float(last["mark"]), 2) if last["pos"] else None
-        if not last["pos"]:
-            state["pending_next_open"] = None
+        last = max(bars, key=lambda bar: pd.Timestamp(bar["date"]))
+        state = _state_at_bar(root, last)
+    else:
+        state = dict(
+            root=root,
+            last_bar=None,
+            tk=None,
+            close_raw=None,
+            signal_today=None,
+            pos=0,
+            stopped_sig=0,
+            pending_next_open=None,
+        )
     return dict(trades=trades, events=events, bars=bars, stops=stops, state=state, killed=True)
 
 
@@ -680,20 +901,35 @@ def log_records(campaign_result):
     return records
 
 
+def _jsonl_keys(path):
+    """Keys already stored. Malformed lines and duplicate keys fail closed."""
+    keys = []
+    for lineno, line in enumerate(Path(path).read_text().splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            payload = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"malformed JSONL {path}:{lineno}") from exc
+        key = payload.get("key") if isinstance(payload, dict) else None
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"malformed JSONL {path}:{lineno} missing key")
+        keys.append(key)
+    if len(keys) != len(set(keys)):
+        raise ValueError(f"duplicate evidence keys in {path}")
+    return set(keys)
+
+
 def append_log(path, records):
-    """Append new records. Duplicate keys are skipped. Never writes the R3 log."""
+    """Append new records. Duplicate keys are skipped. Never writes the R3 log.
+
+    A malformed line or a key that is already stored twice raises, and nothing
+    is appended. Skipping a bad line would hide its key and write a second copy.
+    """
     target = Path(path)
     if target.name == R3_LOG_NAME:
         raise RuntimeError("refusing to write shadow_log.jsonl")
-    seen = set()
-    if target.exists():
-        for line in target.read_text().splitlines():
-            if not line.strip():
-                continue
-            try:
-                seen.add(json.loads(line)["key"])
-            except (json.JSONDecodeError, KeyError, TypeError):
-                continue
+    seen = _jsonl_keys(target) if target.exists() else set()
     written = []
     with target.open("a") as handle:
         for record in records:
