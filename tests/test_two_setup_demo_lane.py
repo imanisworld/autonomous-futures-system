@@ -714,6 +714,134 @@ def test_stale_signal_is_not_placed(rig):
     assert _events(rig)[0]["skip_reason"] == "stale_signal"
 
 
+def test_future_bar_is_not_admitted_and_does_not_consume_the_signal(rig):
+    """A bar timestamp ahead of the clock must not place, and must not burn
+    the geometry so the real bar can still be admitted."""
+    start = _utc(12, 0)
+    runtime.process_bar(
+        cfg=rig.cfg, log_dir=rig.base, instrument="MNQ", bar_ts=start.isoformat(),
+        bar_close=20_000.0, timeframe_minutes=15, shadow_candidates=[_s22()],
+        broker_factory=lambda: rig.acct, now=start - timedelta(minutes=30),
+    )
+    assert rig.acct.submits == []
+    assert _events(rig)[0]["skip_reason"] == "future_bar"
+    assert _state(rig)["seen"] == []
+    assert _state(rig)["trading_date"] == DAY.isoformat()
+    _bar(rig, 12, 0, [_s22()])
+    assert len(rig.acct.submits) == 1
+
+
+def test_future_eod_bar_does_not_close_or_roll_an_open_position(rig):
+    _bar(rig, 12, 0, [_s22()])
+    row = next(iter(_state(rig)["orders"].values()))
+    rig.acct.fill_entry(row["order_ids"]["entry"], 20_000.25)
+    future = _utc(16, 0) + timedelta(days=1)
+    runtime.process_bar(
+        cfg=rig.cfg, log_dir=rig.base, instrument="MNQ", bar_ts=future.isoformat(),
+        bar_close=20_010.0, timeframe_minutes=5, shadow_candidates=None,
+        broker_factory=lambda: rig.acct, now=_utc(12, 30),
+    )
+    state = _state(rig)
+    assert state["trading_date"] == DAY.isoformat()
+    assert state["orders"][row["candidate_key"]]["status"] == lane.OPEN
+    assert rig.acct.closes == []
+
+
+def test_stale_flat_window_bar_does_not_flatten_later_positions(rig):
+    """A flat-window bar is liquidation authority only while the clock is
+    still inside that window. A resent morning bar in the afternoon is not."""
+    _bar(rig, 12, 0, [_s22()])
+    row = next(iter(_state(rig)["orders"].values()))
+    rig.acct.fill_entry(row["order_ids"]["entry"], 20_000.25)
+    runtime.process_bar(
+        cfg=rig.cfg, log_dir=rig.base, instrument="MNQ", bar_ts=_utc(10, 0).isoformat(),
+        bar_close=20_000.0, timeframe_minutes=5, shadow_candidates=None,
+        broker_factory=lambda: rig.acct, now=_utc(12, 30),
+    )
+    assert _state(rig)["orders"][row["candidate_key"]]["status"] == lane.OPEN
+    assert rig.acct.closes == []
+    assert rig.acct.cancels == []
+
+
+def test_previous_day_bar_does_not_wipe_or_flatten_todays_state(rig):
+    _bar(rig, 12, 0, [_s22()])
+    row = next(iter(_state(rig)["orders"].values()))
+    key = row["candidate_key"]
+    rig.acct.fill_entry(row["order_ids"]["entry"], 20_000.25)
+    yesterday = _utc(12, 0) - timedelta(days=1)
+    runtime.process_bar(
+        cfg=rig.cfg, log_dir=rig.base, instrument="MNQ", bar_ts=yesterday.isoformat(),
+        bar_close=20_000.0, timeframe_minutes=15, shadow_candidates=[_s22(entry=20_050.25)],
+        broker_factory=lambda: rig.acct, now=_utc(12, 30),
+    )
+    state = _state(rig)
+    assert state["trading_date"] == DAY.isoformat()
+    assert state["orders"][key]["status"] == lane.OPEN
+    assert rig.acct.closes == []
+    assert len(rig.acct.submits) == 1
+    assert _events(rig)[-1]["skip_reason"] == "stale_bar"
+
+
+def test_previous_day_bar_does_not_replace_todays_closed_state(rig):
+    st = lane.empty_state(DAY)
+    st["seen"] = ["keep-me"]
+    st["orders"]["done"] = {
+        "candidate_key": "done", "strategy": "ema_pullback_trend", "setup": "ema_pullback_trend",
+        "market": "MNQ", "direction": "LONG", "entry": 20_000.0, "stop": 19_950.0,
+        "target": 20_110.0, "risk_usd": 100.0, "status": lane.CLOSED, "client_order_id": "t2-done",
+    }
+    lane.save_state(rig.base, st)
+    yesterday = _utc(12, 0) - timedelta(days=1)
+    runtime.process_bar(
+        cfg=rig.cfg, log_dir=rig.base, instrument="MNQ", bar_ts=yesterday.isoformat(),
+        bar_close=20_000.0, timeframe_minutes=15, shadow_candidates=[_s22()],
+        broker_factory=lambda: rig.acct, now=_utc(12, 30),
+    )
+    state = _state(rig)
+    assert state["trading_date"] == DAY.isoformat()
+    assert state["seen"] == ["keep-me"]
+    assert state["orders"]["done"]["status"] == lane.CLOSED
+    assert rig.acct.submits == []
+
+
+def test_both_stop_and_target_filled_reconciles_without_booking_a_win(rig):
+    _bar(rig, 12, 0, [_s22()])
+    row = next(iter(_state(rig)["orders"].values()))
+    rig.acct.fill_entry(row["order_ids"]["entry"], 20_000.25)
+    rig.acct.orders[row["order_ids"]["target"]].update(status="filled", fill=20_100.0)
+    rig.acct.orders[row["order_ids"]["stop"]].update(status="filled", fill=19_950.0)
+    _bar(rig, 12, 15)
+    st = _state(rig)["orders"][row["candidate_key"]]
+    assert st["status"] == lane.RECONCILE_REQUIRED
+    assert st["reconcile_reason"] == "target_and_stop_both_filled"
+    assert "net_pnl_usd" not in st
+    assert rig.acct.closes == []
+
+
+def test_eod_child_cancel_that_reports_both_filled_reconciles(rig, monkeypatch):
+    _bar(rig, 12, 0, [_s22()])
+    row = next(iter(_state(rig)["orders"].values()))
+    rig.acct.fill_entry(row["order_ids"]["entry"], 20_000.25)
+
+    def both_filled(self, *oids):
+        out = {}
+        for oid in oids:
+            if oid is None:
+                continue
+            self.acct.orders.setdefault(oid, {})
+            self.acct.orders[oid]["status"] = "filled"
+            self.acct.orders[oid]["fill"] = 20_010.0
+            out[oid] = "filled"
+        return out
+
+    monkeypatch.setattr(FakeAdapter, "cancel_confirmed", both_filled)
+    _bar(rig, 15, 45, tf=5)
+    st = _state(rig)["orders"][row["candidate_key"]]
+    assert st["status"] == lane.RECONCILE_REQUIRED
+    assert st["reconcile_reason"] == "target_and_stop_both_filled"
+    assert rig.acct.closes == []
+
+
 def test_evidence_is_isolated_from_four_hr_shadow_and_paper(rig):
     _bar(rig, 12, 0, [_s22()])
     files = {p.relative_to(rig.base).as_posix() for p in rig.base.rglob("*") if p.is_file()}

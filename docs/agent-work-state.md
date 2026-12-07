@@ -1,6 +1,21 @@
 # Agent Work State
 
-## START HERE — 2026-11-11 docs-only current-state refresh
+## START HERE — 2026-12-07 two-setup DEMO lane execution audit
+
+Execution audit of merged PR #1294 only. Activation stays **HOLD**. Do not deploy, restart, arm the lane, or change risk limits from this note.
+
+| Item | State |
+|---|---|
+| **Main audited** | `a84d433651fd64a64918354a9038b5f6a96c6fba` — merge of #1294 (`feat(demo): two-setup Tradovate DEMO lane for MES/MNQ`). Merged 2026-11-19. Not open. |
+| **Open PR noted** | Newest open PR at the start of this audit was **#1295** (draft, docs only). It is not this lane. |
+| **Branch** | `cursor/two-setup-demo-bar-clock-08b3`. PR #1298. Code fix for proven defects only. Head is the commit that contains this note. |
+| **Fixed** | A future bar, a resent flat-window bar while the clock is outside that window, or a previous-day bar could flatten today's lots or roll lane state backward. Stop and target both filled booked one outcome and sent nothing about the other. |
+| **Not changed** | No tighter exposure cap. Per-market cap stays 3 (MES+MNQ can be 6). One contract is per order. `webhook/reconciler.py`, `webhook/app.py`, push relay, Trend R3, and the options bar pipeline were not edited. |
+| **Account risk** | **BLOCKED for the operator.** The lane does not call `RiskEngine`. Its budget is its own $1,000 gross loss. 4HR keeps its own $400. No combined account halt was added. |
+| **Tests** | `.venv/bin/pytest -q -p no:cacheprovider tests/test_two_setup_demo_lane.py tests/test_wide_stop_demo_runtime.py`: 175 passed. Full suite `.venv/bin/pytest -q -p no:cacheprovider --ignore=.env.example --ignore=.env.local.example --continue-on-collection-errors tests`: 9462 passed, 8 skipped, 0 failed. |
+| **NEXT** | Independent review of this branch's exact head. Do not merge, deploy, or arm the lane from this checkpoint. |
+
+## Previous — 2026-11-11 docs-only current-state refresh
 
 Docs only. No code, config, ledger, or execution change. Do not deploy from this note. Do not rerun or re-score a slice. Do not edit #1262 or #1260.
 
