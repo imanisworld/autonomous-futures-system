@@ -150,6 +150,14 @@ def test_rotation_secrets_do_not_replace_primary(monkeypatch):
     assert wrong.status_code == 401
 
 
+def test_query_secret_default_stays_on_until_tradingview_migration_is_proven(monkeypatch):
+    """Live alerts still authenticate with ?secret=. Do not flip the default."""
+    import webhook.app as app_module
+
+    monkeypatch.delenv("ALLOW_SECRET_IN_QUERY", raising=False)
+    assert app_module._allow_secret_in_query() is True
+
+
 def test_secret_in_query_allowed_by_default(monkeypatch):
     monkeypatch.setenv("WEBHOOK_SECRET", "s3cret")
     monkeypatch.setenv("PUBLIC_DEMO_MODE", "false")

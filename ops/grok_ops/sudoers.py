@@ -6,6 +6,8 @@ visudo -c is the syntax check; validate_sudoers_text is the policy check.
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -54,6 +56,12 @@ def validate_sudoers_text(text: str) -> None:
     found: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
+        lowered = stripped.lower()
+        # `#include` is a comment to a line filter and a file include to
+        # visudo. Reject it here so the result does not depend on whether this
+        # process can read the host sudoers policy.
+        if lowered.startswith("#include") or lowered.startswith("@include"):
+            raise ValueError("sudoers includes another file")
         if not stripped or stripped.startswith("#") or stripped.startswith("Defaults"):
             continue
         prefix = "grok-ops ALL=(root) NOPASSWD:"
@@ -74,18 +82,35 @@ def validate_sudoers_text(text: str) -> None:
         raise ValueError("sudoers verb paths do not match the allowlist")
 
 
+def _resolve_visudo(visudo: str) -> str:
+    """Find visudo without trusting PATH. CI images do not all include sbin."""
+    if visudo and visudo != "visudo" and os.path.isabs(visudo):
+        return visudo
+    for candidate in ("/usr/sbin/visudo", "/sbin/visudo"):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    found = shutil.which("visudo")
+    if found:
+        return found
+    raise ValueError("visudo is required to check the sudoers drop-in")
+
+
 def visudo_check(text: str, visudo: str = "visudo") -> None:
     validate_sudoers_text(text)
+    binary = _resolve_visudo(visudo)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".sudoers", delete=False) as handle:
         handle.write(text)
         path = handle.name
     try:
-        result = subprocess.run(
-            [visudo, "-c", "-f", path],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
+        try:
+            result = subprocess.run(
+                [binary, "-c", "-I", "-f", path],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+        except FileNotFoundError as exc:
+            raise ValueError("visudo is required to check the sudoers drop-in") from exc
     finally:
         Path(path).unlink(missing_ok=True)
     if result.returncode != 0:

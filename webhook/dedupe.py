@@ -32,9 +32,32 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from datetime import timezone
 from typing import Callable
 
+from webhook.state_builder import parse_timestamp
+
 DEFAULT_TTL_SECONDS = 600
+
+
+def _canonical_bar_time(bar_time: str | None) -> str:
+    """One key for unix seconds, unix milliseconds, and equivalent ISO forms.
+
+    Unparseable values stay as trimmed text so two identical raw strings still
+    collide and a garbage timestamp is not dropped from the key.
+    """
+    if bar_time is None:
+        return ""
+    raw = str(bar_time).strip()
+    if not raw:
+        return ""
+    try:
+        parsed = parse_timestamp(raw)
+    except (ValueError, OSError, OverflowError):
+        return raw.upper()
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return str(int(parsed.timestamp()))
 
 
 def dedupe_key(
@@ -45,10 +68,13 @@ def dedupe_key(
 ) -> str:
     """Build the canonical dedupe key. Price is intentionally not included;
     timeframe is (a 5m and a 15m bar sharing an open time are different bars)."""
-    return "|".join(
-        str(part if part is not None else "").strip().upper()
-        for part in (symbol, alert, bar_time, timeframe)
+    parts = (
+        str(symbol if symbol is not None else "").strip().upper(),
+        str(alert if alert is not None else "").strip().upper(),
+        _canonical_bar_time(bar_time),
+        str(timeframe if timeframe is not None else "").strip().upper(),
     )
+    return "|".join(parts)
 
 
 @dataclass
@@ -80,9 +106,12 @@ class DedupeCache:
         now = self.clock()
         self._evict_expired(now)
         key = dedupe_key(symbol, alert, bar_time, timeframe)
-        seen = key in self._seen
+        if key in self._seen:
+            # A duplicate must not extend the window. Refreshing the stamp let
+            # a stream of retries keep one bar alive past the original TTL.
+            return True
         self._seen[key] = now
-        return seen
+        return False
 
     def clear(self) -> None:
         self._seen.clear()

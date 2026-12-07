@@ -253,10 +253,15 @@ def _gate_html(next_path: str, error: bool) -> str:
 
 
 def _allow_secret_in_query() -> bool:
-    """The webhook secret may still travel as a URL query param (?secret=) while
-    this is on (default). Query params leak into access logs / browser history, so
-    prefer the request body or X-Webhook-Secret header and flip this off once the
-    TradingView alert is updated."""
+    """Whether `?secret=` is still accepted.
+
+    The live default stays on. webhook/log_redaction.py records that TradingView
+    alerts on this deployment send the secret in the query string. Header and
+    JSON-body auth already work, and ALLOW_SECRET_IN_QUERY=false fails closed
+    without a code change. Flipping this default is BLOCKED until every live
+    alert is shown to authenticate without the query parameter. A blind flip
+    would reject those alerts.
+    """
     return _env_flag("ALLOW_SECRET_IN_QUERY", default=True)
 
 
@@ -340,11 +345,69 @@ def _verify_webhook_secret(provided: str | None) -> None:
         raise HTTPException(status_code=401, detail="Invalid webhook secret")
 
 
-def _client_ip(request: Request) -> str:
-    forwarded = request.headers.get("x-forwarded-for", "").split(",", 1)[0].strip()
-    if forwarded:
-        return forwarded
+# "legacy" is the current production behavior: the leftmost X-Forwarded-For
+# hop is treated as the client. That hop is client-controlled unless a
+# trusted proxy appended it. The live proxy topology (whether nginx sets
+# X-Forwarded-For on the TradingView webhook location, and which peer address
+# the app sees) is not verified in this repo. The default therefore stays
+# legacy. Switching it is BLOCKED until that topology is verified, because
+# ignoring the header could bucket or allowlist-reject valid alerts.
+_FORWARDED_FOR_MODE_ENV = "WEBHOOK_FORWARDED_FOR_MODE"
+_TRUSTED_PROXY_IPS_ENV = "TRUSTED_PROXY_IPS"
+_FORWARDED_FOR_MODE_DEFAULT = "legacy"
+_FORWARDED_FOR_MODES = frozenset({"legacy", "direct", "trusted-proxy"})
+
+
+def _forwarded_for_mode() -> str:
+    raw = os.getenv(_FORWARDED_FOR_MODE_ENV)
+    if raw is None or raw.strip() == "":
+        return _FORWARDED_FOR_MODE_DEFAULT
+    mode = raw.strip().lower()
+    if mode in _FORWARDED_FOR_MODES:
+        return mode
+    # An explicit unknown value fails closed to the direct peer.
+    return "direct"
+
+
+def _trusted_proxy_ips() -> set[str]:
+    raw = os.getenv(_TRUSTED_PROXY_IPS_ENV, "")
+    return {ip.strip() for ip in raw.split(",") if ip.strip()}
+
+
+def _peer_ip(request: Request) -> str:
     return request.client.host if request.client else "unknown"
+
+
+def _forwarded_hops(request: Request) -> list[str]:
+    raw = request.headers.get("x-forwarded-for", "")
+    return [part.strip() for part in raw.split(",") if part.strip()]
+
+
+def _client_ip(request: Request) -> str:
+    """Client address used for the webhook allowlist and rate limit.
+
+    direct: ignore X-Forwarded-For.
+    trusted-proxy: honor the header only when the immediate peer is listed in
+    TRUSTED_PROXY_IPS, and then use the rightmost hop that is not itself a
+    trusted proxy (the address that proxy appended). A spoofed left hop is
+    ignored.
+    legacy: leftmost hop, unchanged production behavior. See the mode note
+    above. Do not change the default without proxy-topology proof.
+    """
+    peer = _peer_ip(request)
+    mode = _forwarded_for_mode()
+    hops = _forwarded_hops(request)
+    if mode == "direct" or not hops:
+        return peer
+    if mode == "legacy":
+        return hops[0]
+    trusted = _trusted_proxy_ips()
+    if peer not in trusted:
+        return peer
+    for hop in reversed(hops):
+        if hop not in trusted:
+            return hop
+    return hops[-1]
 
 
 def _rate_bucket_for_path(path: str) -> tuple[str, int]:

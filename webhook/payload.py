@@ -194,13 +194,19 @@ class AlertPayload(BaseModel):
         """
         Reject payloads where close price is outside the known range for the
         instrument.  Catches MNQ prices accidentally sent for MES ticker, etc.
+
+        Root parsing is futures_root(), the same normalizer the ingest route
+        uses. Character-stripping treated MNQU2026 and CME_MINI:MNQ1! as
+        unknown instruments and skipped the range. state_builder imports
+        AlertPayload, so this import stays inside the validator to avoid a
+        circular import at module load.
         """
-        root = self.ticker.upper().lstrip("1234567890")  # strip contract suffix
-        # Strip trailing digits + common exchange suffixes (MES1!, MNQU2026…)
-        for suffix in ("!", "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
-                       "H", "M", "U", "Z"):
-            root = root.rstrip(suffix)
-        lo, hi = _PRICE_RANGES.get(root, (0, float("inf")))
+        from webhook.state_builder import futures_root
+
+        root = futures_root(self.ticker, tuple(_PRICE_RANGES))
+        if root is None:
+            return self
+        lo, hi = _PRICE_RANGES[root]
         if not (lo <= self.close <= hi):
             raise ValueError(
                 f"Price {self.close} is outside the expected range "

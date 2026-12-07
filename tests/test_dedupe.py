@@ -10,6 +10,8 @@ alert survived at a 602.7s gap while MNQ's died at 593.6s.
 """
 from __future__ import annotations
 
+from datetime import datetime, timezone
+
 from webhook.dedupe import DedupeCache, dedupe_key
 
 
@@ -64,3 +66,72 @@ def test_ttl_expiry_still_applies():
 def test_key_includes_timeframe_and_none_stays_distinct():
     assert dedupe_key("MNQ1!", "signal", "123", "5") != dedupe_key("MNQ1!", "signal", "123", "15")
     assert dedupe_key("MNQ1!", "signal", "123") == dedupe_key("MNQ1!", "signal", "123", None)
+
+
+def test_equivalent_timestamp_forms_dedupe_without_collapsing_timeframes():
+    instant = datetime.fromtimestamp(1784255400, tz=timezone.utc)
+    forms = (
+        "1784255400000",
+        "1784255400",
+        instant.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        instant.isoformat(),
+        instant.strftime("%Y-%m-%dT%H:%M:%S.000Z"),
+    )
+    clock = FakeClock()
+    cache = DedupeCache(ttl_seconds=600, clock=clock)
+    assert cache.is_duplicate("MNQ1!", "signal", forms[0], timeframe="15") is False
+    for form in forms[1:]:
+        assert cache.is_duplicate(" mnq1! ", "signal", f" {form} ", timeframe="15") is True
+    assert cache.is_duplicate("MNQ1!", "signal", forms[0], timeframe="5") is False
+    assert dedupe_key("MNQ1!", "signal", forms[0], "15") == dedupe_key("MNQ1!", "signal", forms[-1], "15")
+    assert dedupe_key("MNQ1!", "signal", forms[0], "15") != dedupe_key("MNQ1!", "signal", forms[0], "5")
+
+
+def test_duplicate_hit_does_not_refresh_ttl():
+    clock = FakeClock()
+    cache = DedupeCache(ttl_seconds=600, clock=clock)
+    assert cache.is_duplicate("MES1!", "signal", "1784255400000", timeframe="15") is False
+    clock.advance(100)
+    assert cache.is_duplicate("MES1!", "signal", "1784255400000", timeframe="15") is True
+    clock.advance(600)  # 700s after the first sight, 600s after the duplicate
+    assert cache.is_duplicate("MES1!", "signal", "1784255400000", timeframe="15") is False
+
+
+def test_endpoint_equivalent_timestamps_are_duplicates_and_timeframes_stay_isolated(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    import webhook.app as app_module
+
+    monkeypatch.setenv("WEBHOOK_SECRET", "s3cret")
+    monkeypatch.setenv("PUBLIC_DEMO_MODE", "false")
+    app_module._RATE_BUCKETS.clear()
+    app_module._DEDUPE.clear()
+    client = TestClient(app_module.app)
+    instant = datetime(2026, 5, 23, 14, 30, tzinfo=timezone.utc)
+    ms = str(int(instant.timestamp() * 1000))
+
+    def post(timestamp: str, timeframe: str):
+        return client.post(
+            "/webhook/alert",
+            json={
+                "ticker": "MNQ1!",
+                "timestamp": timestamp,
+                "timeframe": timeframe,
+                "open": 19500.0,
+                "high": 19510.0,
+                "low": 19490.0,
+                "close": 19505.0,
+            },
+            headers={"X-Webhook-Secret": "s3cret"},
+        )
+
+    first = post(ms, "15")
+    assert first.status_code == 200
+    assert first.json()["queued"] is True
+    second = post("2026-05-23T14:30:00Z", "15")
+    assert second.status_code == 200
+    assert second.json()["decision"] == "DUPLICATE_IGNORED"
+    other_tf = post("2026-05-23T14:30:00+00:00", "5")
+    assert other_tf.status_code == 200
+    assert other_tf.json().get("queued") is True
+    assert other_tf.json().get("decision") != "DUPLICATE_IGNORED"

@@ -93,7 +93,17 @@ fi
 staged="$(mktemp)"
 trap 'rm -f "$staged"' EXIT
 run_py -m ops.grok_ops.sudoers > "$staged"
-visudo -c -f "$staged" >/dev/null
+if [[ -x /usr/sbin/visudo ]]; then
+  VISUDO=/usr/sbin/visudo
+elif [[ -x /sbin/visudo ]]; then
+  VISUDO=/sbin/visudo
+else
+  die "visudo is required" 1
+fi
+# -I: syntax-check this drop-in only. Do not follow includes into host policy,
+# which is unreadable in CI and would make a correct file fail closed for the
+# wrong reason. validate_sudoers_text already rejects include directives.
+"$VISUDO" -c -I -f "$staged" >/dev/null
 install_file 440 "$staged" "$PREFIX/etc/sudoers.d/grok-ops"
 
 key_line="$(run_py -m ops.grok_ops.keys --public-key "$PUBLIC_KEY")"

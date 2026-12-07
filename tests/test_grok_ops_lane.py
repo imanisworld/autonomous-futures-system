@@ -196,6 +196,33 @@ def test_sudoers_is_exact_paths_and_passes_visudo():
     assert "afs-ops-authorize" not in text
 
 
+def test_visudo_check_does_not_depend_on_path(monkeypatch):
+    """CI and local PATHs differ. The check must still run real visudo."""
+    monkeypatch.setenv("PATH", "/usr/bin:/bin")
+    visudo_check(render_sudoers())
+
+
+def test_sudoers_include_is_rejected_without_reading_host_policy():
+    text = render_sudoers() + "#include /etc/sudoers\n"
+    with pytest.raises(ValueError, match="include"):
+        validate_sudoers_text(text)
+    with pytest.raises(ValueError, match="include"):
+        visudo_check(text)
+    with pytest.raises(ValueError, match="include"):
+        validate_sudoers_text(render_sudoers() + "@includedir /etc/sudoers.d\n")
+
+
+def test_visudo_still_rejects_invalid_syntax():
+    """Policy lint does not know every sudoers token. visudo still has to run."""
+    text = render_sudoers().replace(
+        "Defaults:grok-ops env_reset",
+        "Defaults:grok-ops env_reset, not_a_real_option",
+    )
+    validate_sudoers_text(text)
+    with pytest.raises(ValueError):
+        visudo_check(text)
+
+
 def test_sudoers_lint_rejects_wildcard_and_shell():
     text = render_sudoers()
     with pytest.raises(ValueError):
