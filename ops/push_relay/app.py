@@ -114,14 +114,41 @@ class SubscriptionStore:
 
 # ─── VAPID keys ──────────────────────────────────────────────────────────────
 
-def load_or_create_vapid(state_dir: Path) -> tuple[str, str]:
-    """Returns (private_key_pem, public_key_b64url). Generated once per box."""
-    path = state_dir / "vapid.json"
+class VapidKeyError(RuntimeError):
+    """Stored VAPID material exists but cannot be used.
+
+    The file is left in place. Generating a replacement would orphan every
+    subscription created with the previous public key.
+    """
+
+
+def _read_stored_vapid(path: Path) -> tuple[str, str]:
     try:
-        data = json.loads(path.read_text())
-        return data["private_pem"], data["public_b64"]
-    except (FileNotFoundError, ValueError, KeyError):
-        pass
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise VapidKeyError(f"stored VAPID key is unreadable ({type(exc).__name__})") from exc
+    if not isinstance(data, dict):
+        raise VapidKeyError("stored VAPID key is not an object")
+    private_pem = data.get("private_pem")
+    public_b64 = data.get("public_b64")
+    if not isinstance(private_pem, str) or not private_pem.strip():
+        raise VapidKeyError("stored VAPID private key is missing or malformed")
+    if not isinstance(public_b64, str) or not public_b64.strip():
+        raise VapidKeyError("stored VAPID public key is missing or malformed")
+    return private_pem, public_b64
+
+
+def load_or_create_vapid(state_dir: Path) -> tuple[str, str]:
+    """Returns (private_key_pem, public_key_b64url).
+
+    A missing file is generated once. A present file is never rewritten,
+    including when its contents are malformed.
+    """
+    path = state_dir / "vapid.json"
+    if path.exists():
+        return _read_stored_vapid(path)
+    # py_vapid ships with the relay venv only. Keeping the import here avoids
+    # requiring it when the bot test suite imports this module.
     from py_vapid import Vapid  # dependency of pywebpush
 
     v = Vapid()
@@ -164,11 +191,49 @@ def _money(value: Any) -> str:
     return f"{sign}${abs(f):,.2f}"
 
 
+def _blocking_reasons(today: Mapping[str, Any]) -> tuple[bool, list[str]]:
+    """Read entries_blocked from status. Only a real boolean true counts."""
+    subs = today.get("order_submissions")
+    blocked = today.get("entries_blocked") is True
+    reasons: list[str] = []
+    if isinstance(subs, dict) and subs.get("entries_blocked") is True:
+        blocked = True
+    if not blocked or not isinstance(subs, dict):
+        return blocked, []
+    error = subs.get("error")
+    if isinstance(error, str) and error.strip():
+        reasons.append(error.strip())
+    if subs.get("store_trusted") is False:
+        reasons.append("store_untrusted")
+    unresolved = subs.get("unresolved")
+    if isinstance(unresolved, list):
+        for row in unresolved:
+            if not isinstance(row, dict):
+                if row:
+                    reasons.append(str(row))
+                continue
+            parts = [
+                str(row[key])
+                for key in ("state", "instrument", "client_order_id", "last_error")
+                if row.get(key)
+            ]
+            if parts:
+                reasons.append(" ".join(parts))
+    if subs.get("recovery_required") is True and not reasons:
+        reasons.append("recovery_required")
+    deduped: list[str] = []
+    for reason in reasons:
+        if reason not in deduped:
+            deduped.append(reason)
+    return True, deduped[:8]
+
+
 def signature(today: Mapping[str, Any] | None) -> dict[str, Any]:
     """The handful of fields whose change means 'tell the operator'."""
     if not isinstance(today, dict):
         return {}
     pos = today.get("open_position") if isinstance(today.get("open_position"), dict) else None
+    blocked, reasons = _blocking_reasons(today)
     return {
         "has_open_position": bool(today.get("has_open_position")),
         "position": (
@@ -189,16 +254,38 @@ def signature(today: Mapping[str, Any] | None) -> dict[str, Any]:
         "consecutive_losses": int(today.get("consecutive_losses") or 0),
         "max_consecutive_losses": int(today.get("max_consecutive_losses") or 0),
         "date": today.get("date"),
+        "entries_blocked": blocked,
+        "blocking_reasons": reasons,
     }
+
+
+def _entry_block_events(prev: Mapping[str, Any], curr: Mapping[str, Any]) -> list[Event]:
+    """Monitoring notice only. It does not change or bypass execution controls."""
+    was = prev.get("entries_blocked") is True
+    now = curr.get("entries_blocked") is True
+    prev_reasons = list(prev.get("blocking_reasons") or [])
+    curr_reasons = list(curr.get("blocking_reasons") or [])
+    if was == now and prev_reasons == curr_reasons:
+        return []
+    if now:
+        body = "; ".join(curr_reasons) if curr_reasons else "status reports entries_blocked"
+        return [Event(title="Entries blocked", body=body[:240], tag="entries_blocked", url="/risk")]
+    return [Event(
+        title="Entries blocked flag cleared",
+        body="status reports entries_blocked false; execution controls unchanged",
+        tag="entries_blocked",
+        url="/risk",
+    )]
 
 
 def diff_events(prev: Mapping[str, Any] | None, curr: Mapping[str, Any]) -> list[Event]:
     """Events between two signatures. First observation (prev None/empty) → none."""
     if not prev or not curr:
         return []
-    if prev.get("date") != curr.get("date"):
-        return []  # new trading day: counters reset, nothing to announce
     events: list[Event] = []
+    events.extend(_entry_block_events(prev, curr))
+    if prev.get("date") != curr.get("date"):
+        return events  # new trading day: counters reset; a block change still notifies
 
     p_pos, c_pos = prev.get("position"), curr.get("position")
     if c_pos and not p_pos:
@@ -257,6 +344,10 @@ def daily_summary(today: Mapping[str, Any]) -> Event:
     if trades:
         parts.append(f"{wins}W-{losses}L")
     parts.append(f"P&L {pnl}")
+    blocked, block_reasons = _blocking_reasons(today)
+    if blocked:
+        detail = block_reasons[0][:60] if block_reasons else "entries_blocked"
+        parts.append(f"entries blocked: {detail}")
     reasons = today.get("top_no_trade_reasons")
     if not trades and isinstance(reasons, list) and reasons:
         top = reasons[0] if isinstance(reasons[0], dict) else {}

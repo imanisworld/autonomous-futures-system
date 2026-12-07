@@ -30,6 +30,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from execution.order_submission_store import OrderSubmissionStore, SubmissionStoreError
 from execution.tradovate_broker import TradovateBroker, TradovateConfig, TradovateEnvConfigError
 from notifications import plain_english as _pe
 
@@ -112,24 +113,73 @@ def reconcile_submissions_before_entries(config, log_dir: str = "logs", broker=N
     return reconcile_open_position(config, log_dir, broker=broker)
 
 
+def _blocked_submission_recovery(error: str, updated: list | None = None) -> dict:
+    """Fail closed. An unread store is not an empty unresolved list."""
+    view = {
+        "ok": False,
+        "entries_blocked": True,
+        "recovery_required": True,
+        "error": error,
+        "unresolved": [],
+    }
+    if updated is not None:
+        view["updated"] = updated
+    return view
+
+
+def _submission_recovery_view(block: Optional[dict], updated: list) -> dict:
+    """Current entry block after reconciliation, not the preimage."""
+    if not block:
+        return {
+            "ok": True,
+            "entries_blocked": False,
+            "recovery_required": False,
+            "unresolved": [],
+            "updated": updated,
+        }
+    unresolved = [item for item in (block.get("client_order_ids") or []) if item]
+    blocked = (
+        block.get("entries_blocked") is True
+        or block.get("recovery_required") is True
+        or bool(unresolved)
+    )
+    view = {
+        "ok": not blocked,
+        "entries_blocked": blocked,
+        "recovery_required": blocked,
+        "unresolved": unresolved,
+        "updated": updated,
+    }
+    if block.get("reason"):
+        view["reason"] = block["reason"]
+    if block.get("error"):
+        view["error"] = block["error"]
+    return view
+
+
 def _recover_durable_submissions(broker=None) -> dict:
     """Read-only recovery of durable submissions. No flatten and no resend.
 
     Runs even when the journal has no open row. Unreadable broker evidence
-    leaves the record reconcile-required.
+    leaves the record reconcile-required. The returned unresolved ids are
+    read again after reconciliation. A failed reread blocks entries and does
+    not report the earlier snapshot as current state.
     """
-    from execution.order_submission_store import OrderSubmissionStore, SubmissionStoreError
-
     store = OrderSubmissionStore()
     try:
-        block = store.entry_block()
+        before = store.entry_block()
     except SubmissionStoreError as exc:
-        return {"ok": False, "entries_blocked": True, "error": str(exc)}
-    if not block:
-        return {"ok": True, "unresolved": []}
+        return _blocked_submission_recovery(str(exc))
+    if not before:
+        return {
+            "ok": True,
+            "entries_blocked": False,
+            "recovery_required": False,
+            "unresolved": [],
+        }
     updated = []
     if broker is not None and hasattr(broker, "submission_evidence"):
-        for client_id in block.get("client_order_ids") or []:
+        for client_id in before.get("client_order_ids") or []:
             record = store.get(client_id)
             if record is None:
                 continue
@@ -142,7 +192,11 @@ def _recover_durable_submissions(broker=None) -> dict:
             except Exception:
                 logger.warning("submission reconcile failed for %s", client_id, exc_info=True)
                 updated.append("RECONCILE_REQUIRED")
-    return {"ok": True, "unresolved": block.get("client_order_ids") or [], "updated": updated}
+    try:
+        current = store.entry_block()
+    except SubmissionStoreError as exc:
+        return _blocked_submission_recovery(str(exc), updated)
+    return _submission_recovery_view(current, updated)
 
 
 def reconcile_open_position(

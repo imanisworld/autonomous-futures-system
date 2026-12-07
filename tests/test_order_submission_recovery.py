@@ -28,7 +28,7 @@ from execution.order_submission_store import (
 )
 from execution.tradovate_broker import TradovateBroker
 from tests.test_tradovate_entry_fill import _broker
-from webhook.startup_gate import reset_startup_gate, startup_entry_block
+from webhook.startup_gate import reconciliation_blocks, reset_startup_gate, startup_entry_block
 
 
 def _order(client_order_id=None):
@@ -1054,6 +1054,99 @@ def test_m8_duplicate_reconcile_appends_a_second_close(monkeypatch, tmp_path):
     _recover(monkeypatch, tmp_path, broker)
     _recover(monkeypatch, tmp_path, broker)
     assert len([row for row in fresh.get("AFS-m8-real")["history"] if row["to"] == "CLOSED"]) == 1
+
+
+class _SelectiveEvidence:
+    """Closes one durable id and leaves the other inconclusive."""
+
+    def submission_evidence(self, record):
+        if record.get("client_order_id") == "AFS-clear":
+            return {
+                "identity_linked": True,
+                "closed_round_trip": True,
+                "order_found": True,
+                "children_resolved": True,
+                "position_checked": True,
+                "filled_qty": 1,
+                "requested_qty": 1,
+                "status": "filled",
+            }
+        return {"error": "broker down", "identity_linked": False}
+
+
+def test_recovery_returns_refreshed_submission_state(monkeypatch, tmp_path):
+    """Resolved ids must leave the returned unresolved list.
+
+    The pre-reconciliation snapshot still contains AFS-clear. Returning that
+    snapshot keeps a closed submission in ``unresolved`` after the store has
+    moved it to CLOSED.
+    """
+    monkeypatch.setenv("AFS_ORDER_SUBMISSION_DIR", str(tmp_path / "submissions"))
+    store = OrderSubmissionStore()
+    store.reserve_initial_send(_spec("AFS-clear"))
+    store.reserve_initial_send(_spec("AFS-stay"))
+    result = _recover(monkeypatch, tmp_path, _SelectiveEvidence())
+    submissions = result["submissions"]
+    assert store.get("AFS-clear")["state"] == "CLOSED"
+    assert store.get("AFS-stay")["state"] == RECONCILE_REQUIRED
+    assert submissions["unresolved"] == ["AFS-stay"]
+    assert submissions["entries_blocked"] is True
+    assert submissions["ok"] is False
+    assert reconciliation_blocks(result) is True
+
+
+def test_cleared_submission_is_not_reported_unresolved(monkeypatch, tmp_path):
+    """A store that reconciliation just cleared is not an entry block."""
+    monkeypatch.setenv("AFS_ORDER_SUBMISSION_DIR", str(tmp_path / "submissions"))
+    store = OrderSubmissionStore()
+    store.reserve_initial_send(_spec("AFS-clear"))
+    result = _recover(monkeypatch, tmp_path, _SelectiveEvidence())
+    submissions = result["submissions"]
+    assert store.get("AFS-clear")["state"] == "CLOSED"
+    assert submissions["unresolved"] == []
+    assert submissions["entries_blocked"] is False
+    assert submissions["ok"] is True
+    assert reconciliation_blocks(result) is False
+
+
+def test_unreadable_submission_record_keeps_entries_blocked(monkeypatch, tmp_path):
+    """A corrupt record has no client ids and must still block entries.
+
+    Reporting ``ok`` with an empty unresolved list admits entries.
+    """
+    monkeypatch.setenv("AFS_ORDER_SUBMISSION_DIR", str(tmp_path / "submissions"))
+    records = tmp_path / "submissions" / "records"
+    records.mkdir(parents=True)
+    (records / "bad.json").write_text("{", encoding="utf-8")
+    result = _recover(monkeypatch, tmp_path, broker=None)
+    submissions = result["submissions"]
+    assert submissions["entries_blocked"] is True
+    assert submissions["ok"] is False
+    assert submissions["recovery_required"] is True
+    assert reconciliation_blocks(result) is True
+
+
+def test_submission_refresh_failure_does_not_reuse_stale_ids(monkeypatch, tmp_path):
+    """If the post-reconcile read fails, the preimage is not current state."""
+    monkeypatch.setenv("AFS_ORDER_SUBMISSION_DIR", str(tmp_path / "submissions"))
+    store = OrderSubmissionStore()
+    store.reserve_initial_send(_spec("AFS-pre"))
+    real = OrderSubmissionStore.entry_block
+    calls = {"n": 0}
+
+    def flaky(self):
+        calls["n"] += 1
+        if calls["n"] >= 2:
+            raise SubmissionStoreError("refresh failed")
+        return real(self)
+
+    monkeypatch.setattr(OrderSubmissionStore, "entry_block", flaky)
+    result = _recover(monkeypatch, tmp_path, broker=None)
+    submissions = result["submissions"]
+    assert submissions["entries_blocked"] is True
+    assert submissions["ok"] is False
+    assert submissions["unresolved"] != ["AFS-pre"]
+    assert reconciliation_blocks(result) is True
 
 
 def test_fingerprint_is_stable():
