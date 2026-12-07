@@ -56,6 +56,7 @@ from execution.tradovate_supervisor import (
     run_tradovate_supervisor,
 )
 from journal.journal_logger import JournalLogger
+from notifications.decision_queue import NotificationExpired
 from notifications.discord_notifier import notify_discord, send_discord_alert
 from ops.live_box_guard import live_box_drift_report
 from ops.fill_realism import build_fill_realism_status
@@ -725,7 +726,7 @@ def _handle_alert_blocking(payload: AlertPayload) -> None:
                     allowed_now, _, _ = _decision_notification_market_gate(payload, result)
                     if not allowed_now:
                         logger.info("Queued decision Discord message expired at market gate")
-                        return False
+                        raise NotificationExpired("market gate")
                     try:
                         from notifications.discord_router import DiscordRouter as _DR
                         from notifications.discord_notifier import _discord_payload as _card

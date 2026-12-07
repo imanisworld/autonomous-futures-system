@@ -283,10 +283,28 @@ def main(argv: Optional[list[str]] = None) -> int:
                 f"insufficient free space: free={free} required={planned + headroom}"
             )
 
+        mirror_errors: list[str] = []
         for name in mirrors:
-            _atomic_mirror(src_dir / name, dest / name)
+            try:
+                _atomic_mirror(src_dir / name, dest / name)
+            except RuntimeError as exc:
+                # A journal that grows during the copy is not a consistent
+                # mirror, but it must not skip the independent ledger snapshot.
+                if "source changed during mirror copy" not in str(exc):
+                    raise
+                mirror_errors.append(str(exc))
+                print(f"[backup] FAIL: {exc}")
         for source, target in needs_snapshot:
             _snapshot_sqlite_atomic(source, target)
+
+        if mirror_errors:
+            # No OK receipt and no prune. The new ledger snapshot, if any,
+            # stays. A later clean run enforces retention.
+            print(
+                "[backup] FAIL: mirror source changed; "
+                "ledger snapshots were not blocked and nothing was pruned"
+            )
+            return 1
 
         existing = [f.name for f in snap_dir.iterdir() if f.is_file()]
         prune = snapshots_to_prune(

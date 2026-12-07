@@ -391,10 +391,23 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo-root", default=None)
     parser.add_argument("--manifest", default=None)
+    parser.add_argument(
+        "--fingerprint-pin-env",
+        default=FINGERPRINT_PIN_ENV,
+        help=(
+            "Environment variable holding this tree's out-of-band fingerprint pin. "
+            f"Futures releases use {FINGERPRINT_PIN_ENV}. The options scanner uses "
+            f"{SCANNER_FINGERPRINT_PIN_ENV} and must not inherit the futures pin."
+        ),
+    )
     parser.add_argument("--json", action="store_true", help="emit full JSON report")
     args = parser.parse_args()
 
-    report = verify_release(repo_root=args.repo_root, manifest_path=args.manifest)
+    report = verify_release(
+        repo_root=args.repo_root,
+        manifest_path=args.manifest,
+        fingerprint_pin_env=args.fingerprint_pin_env,
+    )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
     else:
@@ -406,7 +419,7 @@ def main() -> int:
         if status == "UNPINNED":
             print(
                 "  ✗ UNPINNED: manifest matches the tree, but "
-                "EXPECTED_RELEASE_FINGERPRINT is not set. This is not OK."
+                f"{args.fingerprint_pin_env} is not set. This is not OK."
             )
         for problem in report["problems"]:
             print(f"  ✗ {problem}")

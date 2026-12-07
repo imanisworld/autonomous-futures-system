@@ -210,6 +210,49 @@ def test_backup_low_space_fails_before_copy_or_prune(tmp_path, monkeypatch):
     assert not receipt.exists()
 
 
+def test_changing_mirror_source_does_not_block_ledger_snapshot(tmp_path, monkeypatch, capsys):
+    import shutil
+
+    src = tmp_path / "logs"
+    src.mkdir()
+    live = src / "journal_live.jsonl"
+    stable = src / "journal_stable.jsonl"
+    live.write_bytes(b"a" * 64)
+    stable.write_bytes(b"b" * 32)
+    _small_sqlite(src / "options_scanner.sqlite", "new")
+    dest = tmp_path / "backup"
+    snap = dest / "snapshots"
+    snap.mkdir(parents=True)
+    kept = []
+    for day in ("2026-11-07", "2026-11-08", "2026-11-09"):
+        old = snap / f"options_scanner.{day}.sqlite"
+        _small_sqlite(old, day)
+        kept.append(old)
+    _backup_env(monkeypatch, src, dest)
+    monkeypatch.setattr(bk, "_today_utc", lambda: date(2026, 11, 10))
+    real_copy = shutil.copy2
+
+    def copy2(source, target, *args, **kwargs):
+        real_copy(source, target, *args, **kwargs)
+        if Path(source).name == "journal_live.jsonl":
+            Path(source).write_bytes(Path(source).read_bytes() + b"\n")
+
+    monkeypatch.setattr(bk.shutil, "copy2", copy2)
+    assert bk.main() == 1
+    out = capsys.readouterr().out
+    assert "source changed during mirror copy: journal_live.jsonl" in out
+    assert " OK" not in out
+    today = snap / "options_scanner.2026-11-10.sqlite"
+    assert today.is_file()
+    with sqlite3.connect(f"file:{today}?mode=ro&immutable=1", uri=True) as db:
+        assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert db.execute("SELECT value FROM t").fetchall() == [("new",)]
+    assert (dest / "journal_stable.jsonl").read_bytes() == b"b" * 32
+    assert not (dest / "journal_live.jsonl").exists()
+    assert all(path.is_file() for path in kept)
+    assert not (dest / "backup_proof_data_latest.json").exists()
+
+
 def test_backup_snapshot_failure_preserves_previous_and_fails(tmp_path, monkeypatch):
     src = tmp_path / "logs"
     src.mkdir()

@@ -277,6 +277,18 @@ def test_release_integrity_check_passes_durable_fingerprint_pin():
         assert "pin= " in result.stdout, result.stdout
 
 
+def test_scanner_integrity_uses_its_own_fingerprint_pin():
+    text = SCRIPT.read_text()
+    start = text.index("options_scanner_release_check()")
+    futures = text[text.index("release_integrity_check()"):start]
+    body = text[start:text.index("\ndiscord_hook()", start)]
+    assert "OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" in body
+    assert "--fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" in body
+    assert 'EXPECTED_RELEASE_FINGERPRINT="$expected_fp"' not in body
+    assert "EXPECTED_RELEASE_FINGERPRINT" in futures
+    assert "OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" not in futures
+
+
 def test_scanner_integrity_check_also_runs_without_bytecode():
     text = SCRIPT.read_text()
     calls = [line for line in text.splitlines() if "-m ops.release_integrity" in line]

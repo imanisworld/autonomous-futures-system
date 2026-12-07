@@ -91,7 +91,8 @@ def test_stale_message_is_not_sent():
     gate.set()
     assert dispatcher.join(3)
     assert seen == []
-    assert dispatcher.dropped == 1
+    assert dispatcher.expired == 1
+    assert dispatcher.dropped == 0
 
 
 def test_false_transport_result_is_not_counted_as_delivered():
@@ -173,3 +174,68 @@ def test_webhook_alert_processing_does_not_wait_for_signal_http(monkeypatch, tmp
     assert dispatcher.join(3)
     assert routes == ["signal"]
     assert dispatcher.delivered == 1
+
+
+def test_market_gate_expiry_is_not_a_delivery_failure(monkeypatch, tmp_path):
+    from datetime import datetime
+    from types import SimpleNamespace
+    from zoneinfo import ZoneInfo
+
+    import notifications.decision_queue as delivery
+    import notifications.futures_advisory as advisory
+    import notifications.discord_router as router_module
+    import webhook.app as app
+    from webhook.payload import AlertPayload
+
+    dispatcher = DecisionDispatcher(sleep=lambda _: None)
+    monkeypatch.setattr(delivery, "DISPATCHER", dispatcher)
+    result = {"decision": "TRADE", "context": {"instrument": "MNQ", "session": "new_york"}}
+    payload = AlertPayload(
+        ticker="MNQ1!",
+        timestamp=datetime(2026, 9, 21, 10, 0, tzinfo=ZoneInfo("America/New_York")).isoformat(),
+        timeframe="15",
+        open=25000.0,
+        high=25010.0,
+        low=24990.0,
+        close=25005.0,
+    )
+    monkeypatch.setattr(
+        app, "_config",
+        SimpleNamespace(
+            log_dir=str(tmp_path),
+            live_quote_enabled=False,
+            discord_notify_decisions=["TRADE"],
+            discord_notifications_enabled=True,
+        ),
+    )
+    monkeypatch.setattr(app, "process_alert", lambda *a, **k: result)
+    monkeypatch.setattr(app, "_record_latest_webhook", lambda *a, **k: None)
+    monkeypatch.setattr(app, "append_observer_response_audit", lambda *a, **k: None)
+    monkeypatch.setattr(advisory, "notify_futures_advisory", lambda *a, **k: 0)
+    calls = {"n": 0}
+
+    def gate(*_args, **_kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return (True, None, "MNQ")
+        return (False, "MARKET_CLOSED_BEFORE_SEND", "MNQ")
+
+    monkeypatch.setattr(app, "_decision_notification_market_gate", gate)
+    sent = []
+
+    class Router:
+        def is_enabled(self, name):
+            return name == "signal"
+
+        def send(self, name, body):
+            sent.append(name)
+            return False
+
+    monkeypatch.setattr(router_module, "DiscordRouter", Router)
+    app._handle_alert_blocking(payload)
+    assert dispatcher.join(3)
+    assert calls["n"] >= 2
+    assert sent == []
+    assert dispatcher.expired == 1
+    assert dispatcher.dropped == 0
+    assert dispatcher.delivered == 0

@@ -20,6 +20,10 @@ MAX_MESSAGE_AGE_SECONDS = 600.0
 MIN_SEND_INTERVAL_SECONDS = 1.0
 
 
+class NotificationExpired(Exception):
+    """The notification is no longer eligible to send. Not a transport failure."""
+
+
 class DecisionDispatcher:
     def __init__(
         self,
@@ -37,6 +41,7 @@ class DecisionDispatcher:
         self._thread: threading.Thread | None = None
         self.delivered = 0
         self.dropped = 0
+        self.expired = 0
 
     def enqueue(self, send: Callable[[], bool]) -> bool:
         """Accept a decision notification without waiting for Discord HTTP."""
@@ -71,14 +76,19 @@ class DecisionDispatcher:
             try:
                 age = self._clock() - queued_at
                 if age > self._max_age:
-                    self.dropped += 1
-                    logger.error("Decision Discord notification %.0fs old; dropped as stale", age)
+                    self.expired += 1
+                    logger.info(
+                        "Decision Discord notification %.0fs old; expired before send",
+                        age,
+                    )
+                elif send() is True:
+                    self.delivered += 1
                 else:
-                    if send() is True:
-                        self.delivered += 1
-                    else:
-                        self.dropped += 1
-                        logger.error("Decision Discord transport did not confirm delivery; dropped")
+                    self.dropped += 1
+                    logger.error("Decision Discord transport did not confirm delivery; dropped")
+            except NotificationExpired:
+                self.expired += 1
+                logger.info("Decision Discord notification expired before send")
             except Exception as exc:  # noqa: BLE001 — worker must survive a failed transport
                 self.dropped += 1
                 # Do not put transport exception messages (potential webhook tokens) in logs.

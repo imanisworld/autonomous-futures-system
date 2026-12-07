@@ -89,7 +89,7 @@ release_integrity_check() {
 }
 
 options_scanner_release_check() {
-  local pid runtime_root configured_root scanner_python commit integrity
+  local pid runtime_root configured_root scanner_python commit integrity scanner_fp
 
   command -v systemctl >/dev/null 2>&1 || return 0
   systemctl is-active --quiet options-scanner 2>/dev/null || return 0
@@ -127,7 +127,10 @@ options_scanner_release_check() {
     return 1
   }
 
-  if ! integrity="$(PYTHONPATH="$runtime_root" "$scanner_python" -B -m ops.release_integrity --repo-root "$runtime_root" 2>&1)"; then
+  # The scanner tree has its own pin. EXPECTED_RELEASE_FINGERPRINT is the futures
+  # pin and must not satisfy this check. A missing scanner pin stays UNPINNED.
+  scanner_fp="$(env_value OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT 2>/dev/null || true)"
+  if ! integrity="$(OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT="$scanner_fp" PYTHONPATH="$runtime_root" "$scanner_python" -B -m ops.release_integrity --repo-root "$runtime_root" --fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT 2>&1)"; then
     printf '%s\n' "$integrity"
     return 1
   fi
