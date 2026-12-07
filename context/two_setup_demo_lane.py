@@ -548,6 +548,12 @@ def load_state(base_log_dir: str | Path, day: date) -> dict[str, Any]:
     if raw["trading_date"] == day.isoformat():
         raw["rollover_blocked"] = False
         return raw
+    # A bar from an earlier trading day must not roll the file backward.
+    # Doing so wiped today's closed history and, when anything was still
+    # live, set rollover_blocked and forced an EOD flatten.
+    if day < date.fromisoformat(raw["trading_date"]):
+        raw["rollover_blocked"] = False
+        return raw
     if live_orders(raw):
         raw["rollover_blocked"] = True
         return raw

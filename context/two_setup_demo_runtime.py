@@ -39,7 +39,7 @@ import json
 import logging
 import os
 import time as _time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
@@ -53,6 +53,9 @@ ENTRY_STOP_LIMIT = "StopLimit"
 #: A signal older than this at decision time is not placed (no chasing a
 #: stale bar after a delayed webhook).
 MAX_SIGNAL_AGE = timedelta(minutes=10)
+#: Same skew allowance as risk.risk_engine._ALERT_FUTURE_TOLERANCE_SECONDS.
+#: A bar timestamp further ahead than this is not a live session clock.
+FUTURE_BAR_TOLERANCE = timedelta(seconds=5)
 EVENTS_PREFIX = "events_"
 DAILY_METRICS_PREFIX = "daily_metrics_"
 _LIVE_ORDER_STATES = {"working", "pending", "pendingnew", "accepted", "suspended",
@@ -771,15 +774,23 @@ def _close_open_position_locked(cfg, base, state, settings, adapter, key, row, *
                                f"{reason.lower()}_{why}_nothing_sent")
     children = [ids.get(role) for role in ("target", "stop") if ids.get(role) is not None]
     cancelled = adapter.cancel_confirmed(*children)
-    for role in ("target", "stop"):
-        if ids.get(role) is not None and cancelled.get(ids.get(role)) == "filled":
-            price = adapter.fill_price(ids.get(role), row["market"])
-            if price is None:
-                return _mark_reconcile(cfg, base, state, settings, key, row,
-                                       f"{role}_filled_price_unreadable")
-            return _record_outcome(base, state, settings, four_hr, key, row, price,
-                                   "TARGET_HIT" if role == "target" else "STOP_HIT",
-                                   valid=True, adapter=adapter)
+    filled_roles = [
+        role for role in ("target", "stop")
+        if ids.get(role) is not None and cancelled.get(ids.get(role)) == "filled"
+    ]
+    if len(filled_roles) > 1:
+        # Both protective children filled: the net position is no longer this
+        # one lot. Booking one fill would hide the other. Send nothing.
+        return _mark_reconcile(cfg, base, state, settings, key, row, "target_and_stop_both_filled")
+    if len(filled_roles) == 1:
+        role = filled_roles[0]
+        price = adapter.fill_price(ids.get(role), row["market"])
+        if price is None:
+            return _mark_reconcile(cfg, base, state, settings, key, row,
+                                   f"{role}_filled_price_unreadable")
+        return _record_outcome(base, state, settings, four_hr, key, row, price,
+                               "TARGET_HIT" if role == "target" else "STOP_HIT",
+                               valid=True, adapter=adapter)
     if (ids.get("stop") is None or len(cancelled) != len(children)
             or any(v != "dead" for v in cancelled.values())):
         return _mark_reconcile(cfg, base, state, settings, key, row,
@@ -842,10 +853,30 @@ def _mark_filled(base, state, settings, four_hr, adapter, key, row) -> dict[str,
 
 
 def _manage(cfg, base, state, settings, four_hr, adapter, decision_time,
-            bar_start: Optional[datetime] = None) -> list[dict[str, Any]]:
+            bar_start: Optional[datetime] = None, now: Optional[datetime] = None) -> list[dict[str, Any]]:
     events: list[dict[str, Any]] = []
-    flat_window = bar_start is not None and lane.in_flat_window(bar_start)
-    eod = lane.at_or_after_eod(decision_time) or state.get("rollover_blocked") or flat_window
+    # Session liquidation follows the clock the bar is processed on, not a
+    # timestamp that is still in the future or a resent earlier bar. Fill
+    # polling below still runs: that reads the broker, not the bar clock.
+    clock = now if now is not None else decision_time
+    future = decision_time > clock + FUTURE_BAR_TOLERANCE
+    try:
+        backward = lane.trading_day(decision_time) < date.fromisoformat(str(state["trading_date"]))
+    except (TypeError, ValueError):
+        backward = False
+    flat_window = (
+        not future
+        and bar_start is not None
+        and lane.in_flat_window(bar_start)
+        and lane.in_flat_window(clock)
+    )
+    bar_eod = (
+        not future
+        and not backward
+        and lane.at_or_after_eod(decision_time)
+        and lane.at_or_after_eod(clock)
+    )
+    eod = bar_eod or bool(state.get("rollover_blocked")) or flat_window
     # Labels: the 4HR flat window wins over EOD (it is the morning case).
     close_reason = "FLAT_WINDOW_CLOSE" if flat_window else "EOD_CLOSE"
     unfilled_reason = "FLAT_WINDOW_UNFILLED" if flat_window else "EOD_UNFILLED"
@@ -886,6 +917,10 @@ def _manage(cfg, base, state, settings, four_hr, adapter, decision_time,
         if status == lane.OPEN:
             target_state = adapter.order_status(ids.get("target"))
             stop_state = adapter.order_status(ids.get("stop"))
+            if target_state == "filled" and stop_state == "filled":
+                events.append(_mark_reconcile(
+                    cfg, base, state, settings, key, row, "target_and_stop_both_filled"))
+                continue
             if target_state == "filled" or stop_state == "filled":
                 role = "target" if target_state == "filled" else "stop"
                 price = adapter.fill_price(ids.get(role), row["market"])
@@ -942,10 +977,22 @@ def _admit(cfg, base, state, settings, adapter_factory, *, market, candidates, b
         key = dedupe_key(market, cand)
         if key in state["seen"]:
             continue
-        lane.mark_seen(state, key)
         geometry = {"entry": entry, "stop": stop, "target": target, "signal_bar_ts": bar_ts,
                     "signal_bar_close": bar_close, "shadow_entry": cand.get("entry"),
                     "shadow_stop": cand.get("stop"), "shadow_target": cand.get("target")}
+        # Do not consume ``seen`` for a bar the clock has not reached, or for
+        # a bar from an earlier trading day than the state already on disk.
+        if decision_time > now + FUTURE_BAR_TOLERANCE:
+            events.append(_skip(base, state, settings, key, cand, market, "future_bar", geometry))
+            continue
+        try:
+            state_day = date.fromisoformat(str(state["trading_date"]))
+        except (TypeError, ValueError):
+            state_day = None
+        if state_day is not None and lane.trading_day(decision_time) < state_day:
+            events.append(_skip(base, state, settings, key, cand, market, "stale_bar", geometry))
+            continue
+        lane.mark_seen(state, key)
         if state.get("rollover_blocked"):
             events.append(_skip(base, state, settings, key, cand, market,
                                 "prior_day_orders_unresolved", geometry))
@@ -1131,6 +1178,10 @@ def process_bar(
     bar_start = _bar_start(bar_ts)
     decision_time = _decision_time(bar_ts, timeframe_minutes)
     now = now or datetime.now(timezone.utc)
+    # A future bar must not roll state onto a trading day the clock has not
+    # reached. That roll set rollover_blocked and flattened today's lots.
+    future_bar = decision_time > now + FUTURE_BAR_TOLERANCE
+    load_day = lane.trading_day(now) if future_bar else lane.trading_day(decision_time)
     factory = broker_factory or (lambda: _broker_factory(base))
     adapter_cache: dict[str, TradovateLaneAdapter] = {}
 
@@ -1141,7 +1192,7 @@ def process_bar(
 
     summary: dict[str, Any] = {"lane": lane.LANE_ID, "settings": settings.public(), "events": []}
     with _lane_lock(base):
-        state = lane.load_state(base, lane.trading_day(decision_time))
+        state = lane.load_state(base, load_day)
         four_hr: list = []
         try:
             four_hr = lane.four_hr_exposures(base)
@@ -1155,8 +1206,9 @@ def process_bar(
                             "What to do: check the Tradovate demo account by hand\n"
                             "-# details: TWO_SETUP_DEMO_MANAGE_BLOCKED")
             else:
-                summary["events"] += _manage(cfg, base, state, settings, four_hr,
-                                             adapter_factory(), decision_time, bar_start)
+                summary["events"] += _manage(
+                    cfg, base, state, settings, four_hr, adapter_factory(), decision_time,
+                    bar_start, now)
         candidates = list(shadow_candidates or [])
         if settings.active and candidates and not lane.at_or_after_eod(decision_time):
             summary["events"] += _admit(
