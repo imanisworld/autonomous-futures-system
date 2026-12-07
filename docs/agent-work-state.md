@@ -1,6 +1,20 @@
 # Agent Work State
 
-## START HERE — 2026-11-11 docs-only current-state refresh
+## START HERE — 2026-12-07 AFS-0814 webhook ingestion (batch 2)
+
+Code only. No merge, deploy, restart, env edit, credential change, or strategy activation.
+
+| Item | State |
+|---|---|
+| **Branch** | `cursor/afs-0814-webhook-ingestion-057c` |
+| **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba` |
+| **Implementation** | `8f6dce508ba277522239651503359cd8b28d10cb` |
+| **Scope** | Price-range roots use `futures_root()`. Dedupe canonicalizes equivalent timestamps and does not refresh TTL on a duplicate hit. Timeframe isolation stays. `WEBHOOK_FORWARDED_FOR_MODE` safe modes (`direct`, `trusted-proxy`) are tested. Live default stays `legacy`. `ALLOW_SECRET_IN_QUERY` default stays on. visudo resolves `/usr/sbin/visudo` or `/sbin/visudo` and rejects include directives. |
+| **Tests** | `.venv/bin/python -B -m pytest -q`: 9481 passed, 8 skipped, 0 failed. |
+| **BLOCKED** | X-Forwarded-For runtime compatibility: proxy topology for the TradingView webhook location is unverified. Do not flip the default off `legacy`. Query-secret default flip: TradingView query-secret use is recorded in `webhook/log_redaction.py` and was not re-proven against the live alerts. Do not set the default to false. |
+| **NEXT** | Independent review of this PR head. Do not merge. Do not deploy. Batch 3 (AFS-0734) is a separate branch from `a84d4336` and does not include this diff. |
+
+## Previous — 2026-11-11 docs-only current-state refresh
 
 Docs only. No code, config, ledger, or execution change. Do not deploy from this note. Do not rerun or re-score a slice. Do not edit #1262 or #1260.
 
