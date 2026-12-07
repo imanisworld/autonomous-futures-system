@@ -8,7 +8,7 @@ Execution audit of merged PR #1294 only. Activation stays **HOLD**. Do not deplo
 |---|---|
 | **Main audited** | `a84d433651fd64a64918354a9038b5f6a96c6fba` — merge of #1294 (`feat(demo): two-setup Tradovate DEMO lane for MES/MNQ`). Merged 2026-11-19. Not open. |
 | **Open PR noted** | Newest open PR at the start of this audit was **#1295** (draft, docs only). It is not this lane. |
-| **Branch** | `cursor/two-setup-demo-bar-clock-08b3`. Code fix for proven defects only. |
+| **Branch** | `cursor/two-setup-demo-bar-clock-08b3`. PR #1298. Code fix for proven defects only. Head is the commit that contains this note. |
 | **Fixed** | A future bar, a resent flat-window bar while the clock is outside that window, or a previous-day bar could flatten today's lots or roll lane state backward. Stop and target both filled booked one outcome and sent nothing about the other. |
 | **Not changed** | No tighter exposure cap. Per-market cap stays 3 (MES+MNQ can be 6). One contract is per order. `webhook/reconciler.py`, `webhook/app.py`, push relay, Trend R3, and the options bar pipeline were not edited. |
 | **Account risk** | **BLOCKED for the operator.** The lane does not call `RiskEngine`. Its budget is its own $1,000 gross loss. 4HR keeps its own $400. No combined account halt was added. |
