@@ -4,6 +4,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from ops.forward_lanes_daily_proof import (
     FORWARD_SESSION_START,
     _journal_armed_binding_stats,
@@ -314,3 +316,67 @@ def test_dropped_connection_marks_track_b_down_and_writes_report(
     assert track_b["health"]["error"] == "ConnectionResetError"
     assert report["overall"] == "FAIL"
     assert json.loads(log.read_text(encoding="utf-8"))["overall"] == "FAIL"
+
+
+class _RawHealth:
+    def __init__(self, payload: bytes) -> None:
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def read(self) -> bytes:
+        return self._payload
+
+
+def _track_b_for_health(tmp_path: Path, monkeypatch, payload: bytes) -> dict:
+    shared, current = _healthy_lane_tree(tmp_path, options_journal="", status_tool=True)
+    monkeypatch.setattr(
+        "ops.forward_lanes_daily_proof.urllib.request.urlopen",
+        lambda *args, **kwargs: _RawHealth(payload),
+    )
+    report = build_report(
+        shared=shared,
+        current=current,
+        now=_AFTER_FORWARD_START,
+        run=_systemd_run('{"overall": "OK", "degraded": []}'),
+    )
+    return _track_b_lane(report)
+
+
+def test_boolean_health_ok_passes_track_b(tmp_path: Path, monkeypatch) -> None:
+    track_b = _track_b_for_health(
+        tmp_path,
+        monkeypatch,
+        b'{"ok": true, "live_trading_enabled": false, "broker": "tradovate"}',
+    )
+    assert track_b["passed"] is True
+    assert track_b["health"]["ok"] is True
+    assert track_b["health"]["broker"] == "tradovate"
+
+
+@pytest.mark.parametrize("payload", [b"[1, 2]", b"null", b'"ok"', b"1", b"true"])
+def test_non_dict_health_does_not_crash_or_pass(tmp_path: Path, monkeypatch, payload: bytes) -> None:
+    track_b = _track_b_for_health(tmp_path, monkeypatch, payload)
+    assert track_b["passed"] is False
+    assert track_b["health"]["ok"] is False
+    assert track_b["health"]["status"] == "MALFORMED"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'{"ok": "false", "live_trading_enabled": false, "broker": "tradovate"}',
+        b'{"ok": "true", "live_trading_enabled": false, "broker": "tradovate"}',
+        b'{"ok": 1, "live_trading_enabled": false, "broker": "tradovate"}',
+        b'{"ok": "yes", "broker": "tradovate"}',
+    ],
+)
+def test_non_boolean_health_ok_does_not_pass(tmp_path: Path, monkeypatch, payload: bytes) -> None:
+    track_b = _track_b_for_health(tmp_path, monkeypatch, payload)
+    assert track_b["passed"] is False
+    assert track_b["health"]["ok"] is False
+    assert track_b["health"]["status"] == "MALFORMED"

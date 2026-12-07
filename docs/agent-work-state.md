@@ -1,6 +1,23 @@
 # Agent Work State
 
-## START HERE — 2026-11-11 docs-only current-state refresh
+## START HERE — 2026-12-07 Batch 1 AFS-0520 runtime safety and monitoring
+
+Code fix only. No merge, deploy, restart, `.env` read, credential use, trading-state change, or strategy activation. Independent review is still required. A green local suite is not merge permission.
+
+| Item | State |
+|---|---|
+| **Branch** | `cursor/afs-0520-runtime-monitoring-454c` |
+| **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba` (local `main` and `origin/main` matched this SHA). Newest open PR before this branch was `#1295`. |
+| **Head** | The single commit on this branch. This checkpoint is inside that commit, so the SHA is `git rev-parse HEAD` on the branch and the PR head after push. Do not review a moving branch name. |
+| **Scope** | `webhook/reconciler.py` re-reads durable submission state after reconciliation and stays fail-closed. `ops/forward_lanes_daily_proof.py` rejects non-dictionary and non-boolean health bodies. `ops/push_relay/app.py` does not replace a malformed VAPID file, and operator notices include `entries_blocked` plus blocking reasons. Monitoring only. |
+| **Not touched** | `webhook/app.py`, `webhook/payload.py`, `webhook/dedupe.py`, `ops/release_integrity.py`, `scripts/backup_proof_data.py`, `notifications/decision_queue.py`, Trend R3, options alert ranker / session calendar, multisetup scanner / bar pipeline. No live lock, broker routing, strategy, options execution, fill model, or risk-threshold edit. |
+| **Tests** | Targeted new tests failed on unmodified main, then passed after the fix. `python3 -B -m pytest -q`: 9476 passed, 8 skipped, 0 failed (772.83s, Python 3.12.3). |
+| **CI** | Not run at commit time. Exact-head CI is still required before review-ready. |
+| **Runtime** | UNVERIFIED. No box check, deploy, or service restart. |
+| **Blockers** | Independent review has not been done. CI on the exact head is not yet green. |
+| **NEXT** | Independent review of the PR at its exact head SHA. Do not merge. Do not deploy. Do not restart services. |
+
+## Previous — 2026-11-11 docs-only current-state refresh
 
 Docs only. No code, config, ledger, or execution change. Do not deploy from this note. Do not rerun or re-score a slice. Do not edit #1262 or #1260.
 

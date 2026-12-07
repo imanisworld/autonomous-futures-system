@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
-
 from datetime import datetime
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from ops.push_relay.app import Event, SubscriptionStore, daily_due, daily_summary, diff_events, signature
+import pytest
+
+from ops.push_relay.app import (
+    Event,
+    SubscriptionStore,
+    daily_due,
+    daily_summary,
+    diff_events,
+    VapidKeyError,
+    load_or_create_vapid,
+    signature,
+)
 
 ET = ZoneInfo("America/New_York")
 
@@ -149,6 +159,106 @@ def test_daily_due_once_per_weekday_after_time():
     assert daily_due(sat, None, "16:15") is False
     assert daily_due(mon_late, None, "") is False
     assert daily_due(mon_late, None, "bad") is False
+
+
+def _blocked_today():
+    return today(order_submissions={
+        "entries_blocked": True,
+        "recovery_required": True,
+        "store_trusted": True,
+        "error": None,
+        "unresolved": [{
+            "client_order_id": "AFS-1",
+            "state": "RECONCILE_REQUIRED",
+            "instrument": "MNQ",
+            "last_error": "identity_not_corroborated",
+        }],
+    })
+
+
+def test_entries_blocked_is_an_operator_notice():
+    """Status flag only. The notice must not say execution was authorized."""
+    before = signature(today())
+    blocked = signature(_blocked_today())
+    assert blocked["entries_blocked"] is True
+    assert "RECONCILE_REQUIRED" in " ".join(blocked["blocking_reasons"])
+    assert "AFS-1" in " ".join(blocked["blocking_reasons"])
+    events = diff_events(before, blocked)
+    notice = next(event for event in events if event.tag == "entries_blocked")
+    assert notice.title == "Entries blocked"
+    assert "RECONCILE_REQUIRED" in notice.body
+    assert "MNQ" in notice.body
+    assert "AFS-1" in notice.body
+    assert "identity_not_corroborated" in notice.body
+    assert "authorized" not in notice.body.lower()
+    assert diff_events(blocked, blocked) == []
+    cleared = diff_events(blocked, signature(today()))
+    assert len(cleared) == 1
+    assert cleared[0].tag == "entries_blocked"
+    assert "entries_blocked false" in cleared[0].body
+    assert "execution controls unchanged" in cleared[0].body
+
+
+def test_entries_blocked_string_is_not_a_block_notice():
+    before = signature(today())
+    fuzzy = signature(today(order_submissions={"entries_blocked": "true", "unresolved": []}))
+    assert fuzzy["entries_blocked"] is False
+    assert diff_events(before, fuzzy) == []
+
+
+def test_malformed_submission_status_does_not_crash_relay_notices():
+    before = signature(today(order_submissions="nope"))
+    assert before["entries_blocked"] is False
+    blocked = signature(today(order_submissions={"entries_blocked": True, "unresolved": "bad"}))
+    events = diff_events(before, blocked)
+    assert [event.title for event in events] == ["Entries blocked"]
+    assert "authorized" not in events[0].body.lower()
+
+
+def test_daily_summary_includes_entries_blocked_reason():
+    event = daily_summary(_blocked_today())
+    assert "entries blocked" in event.body
+    assert "RECONCILE_REQUIRED" in event.body
+    assert "AFS-1" in event.body
+    quiet = daily_summary(today())
+    assert quiet.body == "0 trades · P&L $0.00"
+
+
+def test_malformed_vapid_file_is_not_regenerated(tmp_path: Path):
+    """Stored key material that cannot be read must stay on disk.
+
+    Regenerating replaces the key the existing subscriptions were created
+    with. subscriptions.json must be left untouched as well.
+    """
+    original = b'{"private_pem": "KEEP-ME"}'
+    path = tmp_path / "vapid.json"
+    path.write_bytes(original)
+    subscriptions = tmp_path / "subscriptions.json"
+    subscription_body = b'{"https://push.example/abc": {"subscription": {"endpoint": "https://push.example/abc"}}}\n'
+    subscriptions.write_bytes(subscription_body)
+    with pytest.raises(VapidKeyError):
+        load_or_create_vapid(tmp_path)
+    assert path.read_bytes() == original
+    assert subscriptions.read_bytes() == subscription_body
+
+
+def test_invalid_vapid_json_is_not_replaced(tmp_path: Path):
+    original = b"{not-json"
+    path = tmp_path / "vapid.json"
+    path.write_bytes(original)
+    with pytest.raises(VapidKeyError):
+        load_or_create_vapid(tmp_path)
+    assert path.read_bytes() == original
+
+
+def test_stored_vapid_pair_is_reused_without_rewrite(tmp_path: Path):
+    private = "-----BEGIN PRIVATE KEY-----\nKEEP\n-----END PRIVATE KEY-----\n"
+    public = "cHVi"
+    path = tmp_path / "vapid.json"
+    path.write_text(json.dumps({"private_pem": private, "public_b64": public}), encoding="utf-8")
+    before = path.read_bytes()
+    assert load_or_create_vapid(tmp_path) == (private, public)
+    assert path.read_bytes() == before
 
 
 def test_poll_reuses_one_http_client():

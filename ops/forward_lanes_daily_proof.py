@@ -181,20 +181,28 @@ def check_futures_track_b(
     try:
         with urllib.request.urlopen(health_url, timeout=10) as resp:
             body = json.loads(resp.read().decode("utf-8"))
-        health = {
-            "ok": bool(body.get("ok")),
-            "live_trading_enabled": body.get("live_trading_enabled"),
-            "broker": body.get("broker"),
-        }
+        if not isinstance(body, dict) or body.get("ok") is not True:
+            health = {"ok": False, "error": "MalformedHealth", "status": "MALFORMED"}
+        else:
+            health = {
+                "ok": True,
+                "live_trading_enabled": body.get("live_trading_enabled"),
+                "broker": body.get("broker"),
+            }
     except (
         urllib.error.URLError,
         json.JSONDecodeError,
         TimeoutError,
         ConnectionError,
+        UnicodeError,
+        AttributeError,
+        TypeError,
     ) as exc:
         health["ok"] = False
         health["error"] = type(exc).__name__
-        if not isinstance(exc, json.JSONDecodeError):
+        if isinstance(exc, (json.JSONDecodeError, UnicodeError, AttributeError, TypeError)):
+            health["status"] = "MALFORMED"
+        else:
             health["status"] = "DOWN"
     lock_path = shared / "deploy.lock"
     deploy_lock = lock_path.is_dir() or lock_path.is_file()
