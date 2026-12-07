@@ -1,6 +1,23 @@
 # Agent Work State
 
-## START HERE — 2026-11-11 docs-only current-state refresh
+## START HERE — 2026-12-07 AFS-0734 release and backup integrity
+
+Code fix only. No merge, deploy, restart, env edit, credential change, or strategy activation.
+
+| Item | State |
+|---|---|
+| **Branch** | `cursor/afs-0734-release-backup-057c` |
+| **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba` |
+| **Implementation** | `9809bed7fb3cf9fac99feaaa5f52ca1f3ff3a099` |
+| **Scope** | Scanner fingerprint pin is `OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT`, independent of the futures pin. A journal that changes during mirror copy fails that mirror, does not prune, writes no OK receipt, and still takes the ledger snapshot. Expected Discord expiry is not a delivery failure. |
+| **AFS-0734 record** | No GitHub issue, pull request, or repo document named AFS-0734. Cleanup that exists only in that missing record is BLOCKED. |
+| **Tests** | `.venv/bin/python -B -m pytest -q`: 9459 passed, 8 skipped, 0 failed (766.29s). Targeted pin, drift-gate, backup, and decision-queue tests passed before the full suite. |
+| **Diff review** | Live lock, broker routing, strategy/, options files, paper fill simulation, and risk_rules.yaml untouched. Fail-closed preserved. |
+| **NEXT** | Independent review of the exact PR head. Do not merge. Do not deploy. Do not change a production pin from this note. |
+
+Batch 2 (AFS-0814) is a separate branch from the same base: `cursor/afs-0814-webhook-ingestion-057c`, PR #1299. This branch does not contain that diff. `webhook/app.py` here only distinguishes notification expiry.
+
+## Previous — 2026-11-11 docs-only current-state refresh
 
 Docs only. No code, config, ledger, or execution change. Do not deploy from this note. Do not rerun or re-score a slice. Do not edit #1262 or #1260.
 
