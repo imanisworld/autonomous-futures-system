@@ -701,36 +701,13 @@ def build_frames(run_date=None):
             sys.modules["trend_shadow"] = previous
 
 
-def marked_equity(bars_by_root, trades_by_root, on_date):
-    """Closed-trade net plus open marks as of ``on_date``.
-
-    A trade counts only when both its entry and its exit are on or before
-    ``on_date``. The mark is the open liquidation on the latest bar on or
-    before ``on_date``. An open position is not given a closing fill, and a
-    closed trade is not also left in the mark: the engine records a zero mark
-    on the bar that closes it.
-    """
-    limit = pd.Timestamp(on_date)
-    closed = 0.0
-    n_closed = 0
-    for rows in trades_by_root.values():
-        for trade in rows:
-            if pd.Timestamp(trade["exit"]) <= limit and pd.Timestamp(trade["entry"]) <= limit:
-                closed += float(trade["net"])
-                n_closed += 1
-    latest = {root: 0.0 for root in bars_by_root}
-    for root, rows in bars_by_root.items():
-        chosen = None
-        for bar in rows:
-            stamp = pd.Timestamp(bar["date"])
-            if stamp <= limit and (chosen is None or stamp >= chosen):
-                chosen = stamp
-                latest[root] = float(bar["mark"])
-    return closed, n_closed, closed + sum(latest.values())
-
-
 def scan_kills(bars_by_root, trades_by_root, start):
-    """First session a variant arm trips a risk stop. Control is not scanned."""
+    """First session a variant arm trips a risk stop. Control is not scanned.
+
+    A closed trade counts only when its exit date is a bar label. Counting an
+    exit that is not a bar label is not required to stop a false ``NO_DATA``,
+    and it is not required for the kill-day book. ``_truncate`` keeps that mark.
+    """
     dates = sorted(
         {
             pd.Timestamp(bar["date"])
@@ -738,12 +715,28 @@ def scan_kills(bars_by_root, trades_by_root, start):
             for bar in rows
         }
     )
+    latest = {root: 0.0 for root in bars_by_root}
+    marks_on = {}
+    for root, rows in bars_by_root.items():
+        for bar in rows:
+            marks_on.setdefault(pd.Timestamp(bar["date"]), []).append((root, bar["mark"]))
+    closed_on = {}
+    for rows in trades_by_root.values():
+        for trade in rows:
+            closed_on.setdefault(pd.Timestamp(trade["exit"]), []).append(trade["net"])
+    cumulative = 0.0
+    n_closed = 0
     peak = 0.0
     max_dd = 0.0
     start_ts = None if start is None else pd.Timestamp(start)
     horizon = None if start_ts is None else start_ts + pd.Timedelta(weeks=KILL_WEEKS)
     for label in dates:
-        cumulative, n_closed, equity = marked_equity(bars_by_root, trades_by_root, label)
+        for net in closed_on.get(label, []):
+            cumulative += float(net)
+            n_closed += 1
+        for root, mark in marks_on.get(label, []):
+            latest[root] = mark
+        equity = cumulative + sum(latest.values())
         peak = max(peak, equity)
         max_dd = max(max_dd, peak - equity)
         reasons = []

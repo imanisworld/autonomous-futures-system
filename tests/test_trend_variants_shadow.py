@@ -404,6 +404,13 @@ def test_kill_stops_on_synthetic_losses_do_not_stop_control():
     assert week_reason == "weeks_52"
     assert week_day == horizon
 
+    off_bar_exit = start + pd.Timedelta(days=1)
+    assert mod.scan_kills(
+        {"MNQ": [{"date": start, "mark": 0.0}, {"date": start + pd.Timedelta(days=3), "mark": 0.0}]},
+        {"MNQ": [{"exit": off_bar_exit, "net": -10_400.01, "entry": start}]},
+        start,
+    ) == (None, None)
+
     series_start = "2026-10-13"
     n = 140
     close = np.full(n, 200.0)
