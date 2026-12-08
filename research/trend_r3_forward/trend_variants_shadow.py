@@ -36,7 +36,7 @@ import hashlib
 import importlib.util
 import json
 import sys
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -85,6 +85,7 @@ _ET = ZoneInfo("America/New_York")
 _MISSING_CSV_SHIM_FOR_TESTS = False
 _DISCOVERY_COLUMNS = ("ts", "tk", "root", "o", "h", "l", "c", "v")
 _DISCOVERY_ROOTS = ("MNQ", "MES", "M2K", "MGC", "MCL")
+_EQUITY_ROOTS = frozenset({"MNQ", "MES", "M2K"})
 _SEAM = pd.Timestamp("2025-11-01")
 _SESSION_WEEKDAYS = (6, 0, 1, 2, 3)
 trend_shadow = None
@@ -450,6 +451,112 @@ def discovery_csv_paths(cwd=None):
     return root.parent / "daily_r3.csv", root / "data" / "daily_shadow.csv"
 
 
+def _nth_weekday(year, month, weekday, occurrence):
+    first = date(year, month, 1)
+    return first + timedelta(days=(weekday - first.weekday()) % 7 + 7 * (occurrence - 1))
+
+
+def _last_weekday(year, month, weekday):
+    if month == 12:
+        cursor = date(year + 1, 1, 1) - timedelta(days=1)
+    else:
+        cursor = date(year, month + 1, 1) - timedelta(days=1)
+    return cursor - timedelta(days=(cursor.weekday() - weekday) % 7)
+
+
+def _observed_fixed_holiday(year, month, day):
+    holiday = date(year, month, day)
+    if holiday.weekday() == 5:
+        return holiday - timedelta(days=1)
+    if holiday.weekday() == 6:
+        return holiday + timedelta(days=1)
+    return holiday
+
+
+def _easter_sunday(year):
+    year_mod = year % 19
+    century, century_mod = divmod(year, 100)
+    century_quad, century_quad_mod = divmod(century, 4)
+    leap_correction = (century + 8) // 25
+    lunar_correction = (century - leap_correction + 1) // 3
+    paschal = (year_mod * 19 + century - century_quad - lunar_correction + 15) % 30
+    century_leap, century_leap_mod = divmod(century_mod, 4)
+    weekday_shift = (32 + 2 * century_quad_mod + 2 * century_leap - paschal - century_leap_mod) % 7
+    correction = (year_mod + 11 * paschal + 22 * weekday_shift) // 451
+    month, day_of_month = divmod(paschal + weekday_shift - 7 * correction + 114, 31)
+    return date(year, month, day_of_month + 1)
+
+
+def _closure_sets(year):
+    """CME full closes and early-halt civil dates for one year.
+
+    Full closes match the equity-index holiday set. Early halts are the Monday
+    holidays plus Juneteenth. This is the session calendar for discovery labels,
+    not a change to frozen R3 rules.
+    """
+    full = {
+        _observed_fixed_holiday(year, 1, 1),
+        _easter_sunday(year) - timedelta(days=2),
+        _nth_weekday(year, 11, 3, 4),
+        _observed_fixed_holiday(year, 7, 4),
+        _observed_fixed_holiday(year, 12, 25),
+    }
+    early = {
+        _nth_weekday(year, 1, 0, 3),
+        _nth_weekday(year, 2, 0, 3),
+        _last_weekday(year, 5, 0),
+        _nth_weekday(year, 9, 0, 1),
+        _nth_weekday(year, 11, 3, 4) + timedelta(days=1),
+        _observed_fixed_holiday(year, 6, 19),
+    }
+    return full, early
+
+
+def _as_date(day):
+    if isinstance(day, pd.Timestamp):
+        return day.date()
+    if isinstance(day, datetime):
+        return day.date()
+    if isinstance(day, date):
+        return day
+    return pd.Timestamp(day).date()
+
+
+def _session_unopened(root, day):
+    """True when ``root`` is not expected to print a bar labelled ``day``.
+
+    The label is the calendar date of the 18:00 ET open. Christmas Day and New
+    Year's Day stay expected: that evening session reopens. Equity index roots
+    also skip MLK, Presidents Day, and the Sunday after Juneteenth. Metals and
+    energy keep those sessions. A bar that does show up on an unopened label is
+    still accepted.
+    """
+    civil = _as_date(day)
+    if civil.weekday() not in _SESSION_WEEKDAYS:
+        return False
+    full, early = _closure_sets(civil.year)
+    christmas = _observed_fixed_holiday(civil.year, 12, 25)
+    new_year = _observed_fixed_holiday(civil.year, 1, 1)
+    if civil in full and civil not in {christmas, new_year}:
+        return True
+    nxt = civil + timedelta(days=1)
+    nxt_full, _ = _closure_sets(nxt.year)
+    if nxt in nxt_full and nxt.month != 11 and not (nxt.month == 7 and nxt.day in (3, 4)):
+        return True
+    if civil.weekday() == 6:
+        friday = civil - timedelta(days=2)
+        if friday == _observed_fixed_holiday(friday.year, 7, 4):
+            return True
+        if root in _EQUITY_ROOTS and friday == _observed_fixed_holiday(friday.year, 6, 19):
+            return True
+    if civil.weekday() == 0 and civil in early:
+        if civil.month in (5, 9):
+            return True
+        if root in _EQUITY_ROOTS and civil.month in (1, 2):
+            return True
+    return False
+
+
 def _previous_session(day):
     cursor = pd.Timestamp(day).normalize() - pd.Timedelta(days=1)
     while cursor.weekday() not in _SESSION_WEEKDAYS:
@@ -461,6 +568,20 @@ def _next_session(day):
     cursor = pd.Timestamp(day).normalize() + pd.Timedelta(days=1)
     while cursor.weekday() not in _SESSION_WEEKDAYS:
         cursor += pd.Timedelta(days=1)
+    return cursor
+
+
+def _previous_open_session(root, day):
+    cursor = _previous_session(day)
+    while _session_unopened(root, cursor):
+        cursor = _previous_session(cursor)
+    return cursor
+
+
+def _next_open_session(root, day):
+    cursor = _next_session(day)
+    while _session_unopened(root, cursor):
+        cursor = _next_session(cursor)
     return cursor
 
 
@@ -489,10 +610,12 @@ def _read_discovery_csv(path):
 def validate_forward_discovery(historical, forward, run_date):
     """Reject missing, stale, inconsistent, or incomplete forward discovery data.
 
-    The newest retained session must be the previous session before ``run_date``.
-    There is no allowed freshness gap. A bar labeled ``run_date`` is the
-    incomplete session the frozen loader drops; it does not stand in for a
-    missing completed session. Friday and Saturday are not session labels.
+    Rows on the wrong side of the 2025-11-01 seam are dropped, matching the
+    frozen loader. Each root is checked on its own calendar. An exchange
+    session that does not open may be absent. A regular session may not.
+    The newest required session must be the previous open session before
+    ``run_date``. A bar labeled ``run_date`` is the incomplete session the
+    frozen loader drops. Friday and Saturday are not session labels.
     """
     historical_path = Path(historical)
     forward_path = Path(forward)
@@ -502,39 +625,42 @@ def validate_forward_discovery(historical, forward, run_date):
         raise DiscoveryError("MISSING_HISTORICAL")
     old = _read_discovery_csv(historical_path)
     new = _read_discovery_csv(forward_path)
-    if (old["date"] >= _SEAM).any():
-        raise DiscoveryError("INCONSISTENT historical row on or after 2025-11-01")
-    if (new["date"] < _SEAM).any():
-        raise DiscoveryError("INCONSISTENT forward row before 2025-11-01")
+    old = old[old["date"] < _SEAM]
+    new = new[new["date"] >= _SEAM]
+    if old.empty:
+        raise DiscoveryError("INCOMPLETE historical rows before 2025-11-01")
+    if new.empty:
+        raise DiscoveryError("INCOMPLETE forward rows on or after 2025-11-01")
     run_ts = pd.Timestamp(run_date).normalize()
     if (new["date"] > run_ts).any():
         raise DiscoveryError("INCONSISTENT forward row after run date")
     retained = new[new["date"] < run_ts]
-    expected_last = _previous_session(run_ts)
-    by_root = {}
+    last_historical = pd.Timestamp(old["date"].max())
     for root in _DISCOVERY_ROOTS:
-        dates = sorted(set(retained.loc[retained["root"] == root, "date"]))
+        dates = sorted(pd.Timestamp(stamp) for stamp in set(retained.loc[retained["root"] == root, "date"]))
         if not dates:
             raise DiscoveryError(f"INCOMPLETE no forward rows {root}")
-        by_root[root] = dates
-    if len({tuple(dates) for dates in by_root.values()}) != 1:
-        raise DiscoveryError("INCONSISTENT forward dates differ by root")
-    dates = next(iter(by_root.values()))
-    if dates[-1] != expected_last:
-        raise DiscoveryError(
-            f"STALE newest {pd.Timestamp(dates[-1]).date()} expected {expected_last.date()}"
-        )
-    span = []
-    cursor = pd.Timestamp(dates[0])
-    last = pd.Timestamp(dates[-1])
-    while cursor <= last:
-        if cursor.weekday() in _SESSION_WEEKDAYS:
-            span.append(cursor)
-        cursor += pd.Timedelta(days=1)
-    if list(dates) != span:
-        raise DiscoveryError("INCOMPLETE forward session gap")
-    if _next_session(old["date"].max()) != pd.Timestamp(dates[0]):
-        raise DiscoveryError("INCOMPLETE seam gap between historical and forward")
+        expected_last = _previous_open_session(root, run_ts)
+        newest = dates[-1]
+        if newest < expected_last or expected_last not in dates:
+            raise DiscoveryError(
+                f"STALE newest {newest.date()} expected {expected_last.date()} {root}"
+            )
+        for stamp in dates:
+            if stamp > expected_last and not _session_unopened(root, stamp):
+                raise DiscoveryError(f"INCONSISTENT forward row after last open session {root}")
+        expected_first = _next_open_session(root, last_historical)
+        if dates[0] != expected_first:
+            raise DiscoveryError("INCOMPLETE seam gap between historical and forward")
+        required = []
+        cursor = dates[0]
+        while cursor <= expected_last:
+            if cursor.weekday() in _SESSION_WEEKDAYS and not _session_unopened(root, cursor):
+                required.append(cursor)
+            cursor += pd.Timedelta(days=1)
+        present = [stamp for stamp in dates if stamp <= expected_last and not _session_unopened(root, stamp)]
+        if present != required:
+            raise DiscoveryError(f"INCOMPLETE forward session gap {root}")
     return None
 
 

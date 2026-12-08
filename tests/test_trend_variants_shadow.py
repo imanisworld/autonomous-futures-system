@@ -641,7 +641,7 @@ def test_forward_discovery_rejects_stale_without_a_freshness_gap(tmp_path, monke
 
 def test_forward_discovery_rejects_inconsistent_roots(tmp_path, monkeypatch, capsys):
     work = _write_discovery(tmp_path, diverge=True)
-    _expect_no_data(capsys, work, monkeypatch, "2025-11-06", "INCONSISTENT")
+    _expect_no_data(capsys, work, monkeypatch, "2025-11-06", "STALE")
 
 
 def test_forward_discovery_rejects_incomplete_sessions(tmp_path, monkeypatch, capsys):
@@ -664,13 +664,79 @@ def test_forward_discovery_rejects_null_and_duplicate_and_seam_rows(tmp_path, mo
         "2025-11-06",
         "INCONSISTENT",
     )
-    _expect_no_data(
-        capsys,
-        _write_discovery(tmp_path / "seam", historical_after_seam=True),
-        monkeypatch,
-        "2025-11-06",
-        "INCONSISTENT",
-    )
+    work = _write_discovery(tmp_path / "seam", historical_after_seam=True)
+    monkeypatch.chdir(work)
+    frames = mod.build_frames(run_date="2025-11-06")
+    assert set(frames) == set(_DISCOVERY_ROOTS)
+
+
+def test_equity_unopened_labels_match_the_discovery_holiday_gaps():
+    expected = [
+        "2025-11-27",
+        "2025-12-24",
+        "2025-12-31",
+        "2026-01-19",
+        "2026-02-16",
+        "2026-04-02",
+        "2026-05-25",
+        "2026-06-21",
+        "2026-07-05",
+        "2026-09-07",
+    ]
+    got = []
+    day = pd.Timestamp("2025-11-02")
+    end = pd.Timestamp("2026-11-09")
+    while day <= end:
+        if day.weekday() in _SESSION_WEEKDAYS and mod._session_unopened("MNQ", day):
+            got.append(str(day.date()))
+        day += pd.Timedelta(days=1)
+    assert got == expected
+    assert not mod._session_unopened("MGC", pd.Timestamp("2026-01-19"))
+    assert not mod._session_unopened("MCL", pd.Timestamp("2026-06-21"))
+    assert mod._session_unopened("MGC", pd.Timestamp("2025-11-27"))
+    assert mod._session_unopened("MCL", pd.Timestamp("2026-05-25"))
+
+
+def test_forward_discovery_allows_holiday_gaps_per_root(tmp_path):
+    for run_date in ("2025-11-28", "2025-12-01", "2026-01-05", "2026-11-10"):
+        run_ts = pd.Timestamp(run_date)
+        sessions = _session_labels("2025-11-02", run_ts - pd.Timedelta(days=1))
+        historical_rows = []
+        forward_rows = []
+        for root in _DISCOVERY_ROOTS:
+            historical_rows.extend(_price_rows(root, [pd.Timestamp("2025-10-30")]))
+            historical_rows.extend(_price_rows(root, [pd.Timestamp("2025-11-03")], close=111.0))
+            kept = [day for day in sessions if not mod._session_unopened(root, day)]
+            forward_rows.extend(_price_rows(root, kept))
+        work = tmp_path / run_date / "forward"
+        (work / "data").mkdir(parents=True)
+        historical = tmp_path / run_date / "daily_r3.csv"
+        forward = work / "data" / "daily_shadow.csv"
+        historical.write_text(_csv_text(historical_rows))
+        forward.write_text(_csv_text(forward_rows))
+        assert mod.validate_forward_discovery(historical, forward, run_date) is None
+
+
+def test_forward_discovery_still_rejects_a_regular_session_hole(tmp_path):
+    sessions = [
+        day
+        for day in _session_labels("2025-11-02", "2025-11-05")
+        if day != pd.Timestamp("2025-11-04")
+    ]
+    historical_rows = []
+    forward_rows = []
+    for root in _DISCOVERY_ROOTS:
+        historical_rows.extend(_price_rows(root, [pd.Timestamp("2025-10-30")]))
+        forward_rows.extend(_price_rows(root, sessions))
+    work = tmp_path / "forward"
+    (work / "data").mkdir(parents=True)
+    historical = tmp_path / "daily_r3.csv"
+    forward = work / "data" / "daily_shadow.csv"
+    historical.write_text(_csv_text(historical_rows))
+    forward.write_text(_csv_text(forward_rows))
+    with pytest.raises(mod.DiscoveryError) as exc:
+        mod.validate_forward_discovery(historical, forward, "2025-11-06")
+    assert exc.value.reason.startswith("INCOMPLETE")
 
 
 def test_fresh_complete_forward_discovery_builds_frames(tmp_path, monkeypatch):
