@@ -1,6 +1,24 @@
 # Agent Work State
 
-## START HERE — 2026-11-11 docs-only current-state refresh
+## Batch 5 — 2026-12-07 options bar pipeline
+
+Options lane only. No merge, deploy, restart, `.env`, credential, trading-state, or execution-authority change. Base `main` `a84d433651fd64a64918354a9038b5f6a96c6fba`. Independent review is still required. Do not merge from this note.
+
+| Finding | Status | Where |
+|---|---|---|
+| NYSE early-close rules and 2025-01-09 closure | FIXED — PENDING REVIEW on this docs head. Code commit `41702807487e772b4b38108c681889f775637a14` has green `tests` and `handoff-fields`. | PR #1296 |
+| 2019-2028 calendar parity | VERIFIED against the NYSE Group calendars. No unverified date was closed. | same PR |
+| Blank symbol list after normalization | FIXED — PENDING REVIEW. Head `a6525079bfbd8bd00a61fd9e4893bf0bc6050c27`. `tests` and `handoff-fields` passed. | PR #1297 |
+| Live bar-context construction consolidation | BLOCKED | `multisetup_scanner.py` and `bar_context.py` left duplicated |
+| Trend, prior-daily, and structure-level consolidation | BLOCKED | timezone and input differences; not merged |
+| Alpaca calendar request batching | NOT REPRODUCIBLE | per-day fetch left as the fail-closed cache |
+| Developing-hourly labeling | BLOCKED | relabeling would change alignment classification |
+
+Local full suite on the code commits, from `requirements.lock` plus dev-only pytest/pandas: calendar branch `9461 passed, 8 skipped`; blank-symbol branch `9456 passed, 8 skipped`. This section is documentation. Re-check CI on the commit that adds it before treating the #1296 head as review-ready.
+
+**NEXT:** Independent review of #1296 and #1297 at their exact heads. Do not merge, deploy, or score.
+
+## Previous — 2026-11-11 docs-only current-state refresh
 
 Docs only. No code, config, ledger, or execution change. Do not deploy from this note. Do not rerun or re-score a slice. Do not edit #1262 or #1260.
 
