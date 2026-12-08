@@ -126,9 +126,31 @@ def _last_weekday(year: int, month: int, weekday: int) -> date:
     return candidate - timedelta(days=(candidate.weekday() - weekday) % 7)
 
 
+# One-off full closures named by an NYSE Group notice. Do not add a date
+# that is not on such a notice. 2025-01-09 is the National Day of Mourning
+# for President Jimmy Carter (NYSE Group, 2024-12-30).
+_VERIFIED_SPECIAL_CLOSURES = {
+    date(2025, 1, 9),
+}
+
+
+def _observed_new_years(year: int) -> date | None:
+    """New Year's observance under NYSE Rule 7.2.
+
+    A Saturday New Year's Day is not moved to the prior Friday. That Friday
+    ends a yearly accounting period, and the published 2022 and 2028 calendars
+    both say no New Year's holiday is observed.
+    """
+    holiday = date(year, 1, 1)
+    if holiday.weekday() == 5:
+        return None
+    if holiday.weekday() == 6:
+        return holiday + timedelta(days=1)
+    return holiday
+
+
 def _nyse_closed_days(year: int) -> set[date]:
     closed = {
-        _observed_fixed_holiday(year, 1, 1),
         _nth_weekday(year, 1, 0, 3),
         _nth_weekday(year, 2, 0, 3),
         _easter_sunday(year) - timedelta(days=2),
@@ -138,26 +160,38 @@ def _nyse_closed_days(year: int) -> set[date]:
         _nth_weekday(year, 11, 3, 4),
         _observed_fixed_holiday(year, 12, 25),
     }
+    new_years = _observed_new_years(year)
+    if new_years is not None:
+        closed.add(new_years)
     if year >= 2022:
         closed.add(_observed_fixed_holiday(year, 6, 19))
+    closed.update(day for day in _VERIFIED_SPECIAL_CLOSURES if day.year == year)
     return closed
+
+
+def _early_close_days(year: int) -> set[date]:
+    """1:00 p.m. ET sessions named by the NYSE Group calendars for 2019-2028.
+
+    The standing early closes are the Friday after Thanksgiving, July 3, and
+    December 24, and only when that date is itself a trading session. July 3
+    or December 24 is a full holiday, not an early close, when it is the
+    observed Independence Day or Christmas. The Friday before a Sunday
+    holiday (2021-07-02, 2022-12-23, 2027-07-02) stays a regular close.
+    """
+    closed = _nyse_closed_days(year)
+    candidates = {
+        _nth_weekday(year, 11, 3, 4) + timedelta(days=1),
+        date(year, 7, 3),
+        date(year, 12, 24),
+    }
+    return {day for day in candidates if day.weekday() < 5 and day not in closed}
 
 
 def nyse_session_for(day: date) -> Session | None:
     """Return the NYSE regular session, including holidays and early closes."""
     if day.weekday() >= 5 or day in _nyse_closed_days(day.year):
         return None
-    close = REGULAR_CLOSE
-    if day == _nth_weekday(day.year, 11, 3, 4) + timedelta(days=1):
-        close = EARLY_CLOSE
-    christmas = date(day.year, 12, 25)
-    christmas_eve = christmas - timedelta(days=2) if christmas.weekday() == 6 else christmas - timedelta(days=1)
-    if day == christmas_eve:
-        close = EARLY_CLOSE
-    independence = date(day.year, 7, 4)
-    independence_eve = independence - timedelta(days=2) if independence.weekday() == 6 else independence - timedelta(days=1)
-    if day == independence_eve:
-        close = EARLY_CLOSE
+    close = EARLY_CLOSE if day in _early_close_days(day.year) else REGULAR_CLOSE
     tz = ZoneInfo(EXCHANGE_TIMEZONE)
     open_local = datetime.combine(day, time(9, 30), tzinfo=tz)
     close_local = datetime.combine(day, close, tzinfo=tz)

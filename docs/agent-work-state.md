@@ -7,16 +7,37 @@ Code fix only. No merge, deploy, restart, env edit, credential change, or strate
 | Item | State |
 |---|---|
 | **Branch** | `cursor/afs-0734-release-backup-057c` |
-| **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba` |
+| **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba`, then main `9baed7fc6edd1898d2615d8bfcb55e43c0c019d2` (#1296, #1297). The merge conflict was only this checkpoint. |
+| **Code fix** | `db205698727a0869fa9747cbbb5c5dc40f8ebb01` |
 | **Prior head** | `cdbc78e8068a4bc01557e8ed6c093d9c622615ae` failed review. The drift gate invoked scanner release `47ae01ac`'s checker with `--fingerprint-pin-env`. That CLI accepts only `--repo-root`, `--manifest`, and `--json`, so every run exited 2. |
 | **Fix** | `options_scanner_release_check` runs the futures tree's python (`$PYTHON`, default `$LIVE/.venv/bin/python`) from `$LIVE` with `PYTHONPATH=$LIVE`, `--repo-root` set to the scanner release, and `--fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT`. An unset scanner pin stays UNPINNED. No pin value is invented. Scanner release stays `47ae01ac`. |
 | **Kept** | `9809bed7fb3cf9fac99feaaa5f52ca1f3ff3a099`: scanner pin is independent of the futures pin; a journal that changes during mirror copy fails that mirror, does not prune, writes no OK receipt, and still takes the ledger snapshot; expected Discord expiry is not a delivery failure. |
 | **AFS-0734 record** | No GitHub issue, pull request, or repo document named AFS-0734. Cleanup that exists only in that missing record is BLOCKED. |
-| **Tests** | `.venv/bin/python -B -m pytest -q`: 9460 passed, 8 skipped, 0 failed (769.27s). `tests/test_afs_server_drift_gate.py` and `tests/test_options_scanner_release_pin.py`: 20 passed. New execution test: `test_old_scanner_tree_is_checked_by_the_futures_checker`. |
-| **Diff review** | Live lock, broker routing, strategy/, options files, paper fill simulation, and risk_rules.yaml untouched. Fail-closed preserved. |
-| **NEXT** | Independent review of the exact PR head. Do not review `cdbc78e`. Do not merge. Do not deploy. Do not change a production pin from this note. |
+| **Tests** | `.venv/bin/python -B -m pytest -q` on `db205698` before this merge: 9460 passed, 8 skipped, 0 failed (769.27s). `tests/test_afs_server_drift_gate.py` and `tests/test_options_scanner_release_pin.py`: 20 passed. New execution test: `test_old_scanner_tree_is_checked_by_the_futures_checker`. |
+| **Diff review** | Live lock, broker routing, strategy/, options files, paper fill simulation, and risk_rules.yaml untouched by `db205698`. Fail-closed preserved. |
+| **NEXT** | Independent review of the exact PR head (the merge of `db205698` and `9baed7fc`). Do not review `cdbc78e`. Do not merge. Do not deploy. Do not change a production pin from this note. |
 
-Batch 2 (AFS-0814) is a separate branch from the same base: `cursor/afs-0814-webhook-ingestion-057c`, PR #1299. This branch does not contain that diff. `webhook/app.py` here only distinguishes notification expiry.
+Batch 2 (AFS-0814) is a separate branch from the same original base: `cursor/afs-0814-webhook-ingestion-057c`, PR #1299. This branch does not contain that diff. `webhook/app.py` here only distinguishes notification expiry.
+
+## On main — 2026-12-07 options bar pipeline
+
+Already merged as #1296 and #1297. Kept here so this checkpoint does not drop it. Not part of the scanner-gate fix.
+
+Options lane only. No merge, deploy, restart, `.env`, credential, trading-state, or execution-authority change. Base `main` `a84d433651fd64a64918354a9038b5f6a96c6fba`. Independent review is still required. Do not merge from this note.
+
+| Finding | Status | Where |
+|---|---|---|
+| NYSE early-close rules and 2025-01-09 closure | FIXED — PENDING REVIEW on this docs head. Code commit `41702807487e772b4b38108c681889f775637a14` has green `tests` and `handoff-fields`. | PR #1296 |
+| 2019-2028 calendar parity | VERIFIED against the NYSE Group calendars. No unverified date was closed. | same PR |
+| Blank symbol list after normalization | FIXED — PENDING REVIEW. Head `a6525079bfbd8bd00a61fd9e4893bf0bc6050c27`. `tests` and `handoff-fields` passed. | PR #1297 |
+| Live bar-context construction consolidation | BLOCKED | `multisetup_scanner.py` and `bar_context.py` left duplicated |
+| Trend, prior-daily, and structure-level consolidation | BLOCKED | timezone and input differences; not merged |
+| Alpaca calendar request batching | NOT REPRODUCIBLE | per-day fetch left as the fail-closed cache |
+| Developing-hourly labeling | BLOCKED | relabeling would change alignment classification |
+
+Local full suite on the code commits, from `requirements.lock` plus dev-only pytest/pandas: calendar branch `9461 passed, 8 skipped`; blank-symbol branch `9456 passed, 8 skipped`. This section is documentation. Re-check CI on the commit that adds it before treating the #1296 head as review-ready.
+
+**NEXT:** Independent review of #1296 and #1297 at their exact heads. Do not merge, deploy, or score.
 
 ## Previous — 2026-11-11 docs-only current-state refresh
 

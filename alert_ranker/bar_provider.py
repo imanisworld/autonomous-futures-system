@@ -129,6 +129,8 @@ class AlpacaBarProvider:
             raise BarProviderError("invalid_window", f"end {end} not after start {start}")
 
         requested = [symbol.strip().upper() for symbol in symbols if symbol.strip()]
+        if not requested:
+            raise BarProviderError("no_symbols_requested")
         params: dict[str, Any] = {
             "symbols": ",".join(requested),
             "timeframe": timeframe.name,
