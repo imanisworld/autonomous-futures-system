@@ -129,8 +129,11 @@ options_scanner_release_check() {
 
   # The scanner tree has its own pin. EXPECTED_RELEASE_FINGERPRINT is the futures
   # pin and must not satisfy this check. A missing scanner pin stays UNPINNED.
+  # Scanner release 47ae01ac accepts only --repo-root, --manifest, and --json.
+  # Run this futures tree's checker and point --repo-root at the scanner
+  # release. Do not invent a pin, and do not pass the new flag to that old CLI.
   scanner_fp="$(env_value OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT 2>/dev/null || true)"
-  if ! integrity="$(OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT="$scanner_fp" PYTHONPATH="$runtime_root" "$scanner_python" -B -m ops.release_integrity --repo-root "$runtime_root" --fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT 2>&1)"; then
+  if ! integrity="$({ cd "$LIVE" && OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT="$scanner_fp" PYTHONPATH="$LIVE" "$PYTHON" -B -m ops.release_integrity --repo-root "$runtime_root" --fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT; } 2>&1)"; then
     printf '%s\n' "$integrity"
     return 1
   fi

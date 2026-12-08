@@ -8,12 +8,13 @@ Code fix only. No merge, deploy, restart, env edit, credential change, or strate
 |---|---|
 | **Branch** | `cursor/afs-0734-release-backup-057c` |
 | **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba` |
-| **Implementation** | `9809bed7fb3cf9fac99feaaa5f52ca1f3ff3a099` |
-| **Scope** | Scanner fingerprint pin is `OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT`, independent of the futures pin. A journal that changes during mirror copy fails that mirror, does not prune, writes no OK receipt, and still takes the ledger snapshot. Expected Discord expiry is not a delivery failure. |
+| **Prior head** | `cdbc78e8068a4bc01557e8ed6c093d9c622615ae` failed review. The drift gate invoked scanner release `47ae01ac`'s checker with `--fingerprint-pin-env`. That CLI accepts only `--repo-root`, `--manifest`, and `--json`, so every run exited 2. |
+| **Fix** | `options_scanner_release_check` runs the futures tree's python (`$PYTHON`, default `$LIVE/.venv/bin/python`) from `$LIVE` with `PYTHONPATH=$LIVE`, `--repo-root` set to the scanner release, and `--fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT`. An unset scanner pin stays UNPINNED. No pin value is invented. Scanner release stays `47ae01ac`. |
+| **Kept** | `9809bed7fb3cf9fac99feaaa5f52ca1f3ff3a099`: scanner pin is independent of the futures pin; a journal that changes during mirror copy fails that mirror, does not prune, writes no OK receipt, and still takes the ledger snapshot; expected Discord expiry is not a delivery failure. |
 | **AFS-0734 record** | No GitHub issue, pull request, or repo document named AFS-0734. Cleanup that exists only in that missing record is BLOCKED. |
-| **Tests** | `.venv/bin/python -B -m pytest -q`: 9459 passed, 8 skipped, 0 failed (766.29s). Targeted pin, drift-gate, backup, and decision-queue tests passed before the full suite. |
+| **Tests** | `.venv/bin/python -B -m pytest -q`: 9460 passed, 8 skipped, 0 failed (769.27s). `tests/test_afs_server_drift_gate.py` and `tests/test_options_scanner_release_pin.py`: 20 passed. New execution test: `test_old_scanner_tree_is_checked_by_the_futures_checker`. |
 | **Diff review** | Live lock, broker routing, strategy/, options files, paper fill simulation, and risk_rules.yaml untouched. Fail-closed preserved. |
-| **NEXT** | Independent review of the exact PR head. Do not merge. Do not deploy. Do not change a production pin from this note. |
+| **NEXT** | Independent review of the exact PR head. Do not review `cdbc78e`. Do not merge. Do not deploy. Do not change a production pin from this note. |
 
 Batch 2 (AFS-0814) is a separate branch from the same base: `cursor/afs-0814-webhook-ingestion-057c`, PR #1299. This branch does not contain that diff. `webhook/app.py` here only distinguishes notification expiry.
 
