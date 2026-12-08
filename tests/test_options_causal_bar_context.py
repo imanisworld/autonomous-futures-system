@@ -250,6 +250,36 @@ def test_provider_requires_an_explicit_end_and_always_sends_one():
     assert "end=2026-09-01T17%3A00%3A00Z" in str(captured[0].url)
 
 
+def test_symbols_that_normalize_to_empty_are_rejected_before_any_request():
+    """A watchlist of blanks must not become a provider request for no symbols."""
+    captured: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append(request)
+        symbol = request.url.params.get("symbols", "")
+        bars = {"AAPL": [_wire_bar("2026-09-01T13:30:00Z")]} if symbol == "AAPL" else {}
+        return httpx.Response(200, json={"bars": bars})
+
+    provider = AlpacaBarProvider(
+        base_url="https://data.example",
+        api_key="k",
+        secret_key="s",
+        client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(BarProviderError) as excinfo:
+        asyncio.run(
+            provider.fetch_bars(["", "  ", "\t"], MINUTE_30, utc(2026, 9, 1, 13, 0), CUTOFF)
+        )
+    assert excinfo.value.reason == "no_symbols_requested"
+    assert captured == []
+
+    asyncio.run(
+        provider.fetch_bars(["  ", "AAPL"], MINUTE_30, utc(2026, 9, 1, 13, 0), CUTOFF)
+    )
+    assert len(captured) == 1
+    assert "symbols=AAPL" in str(captured[0].url)
+
+
 def _wire_bar(t: str, price: float = 100.0) -> dict:
     return {"t": t, "o": price, "h": price + 1, "l": price - 1, "c": price + 0.5,
             "v": 1000, "vw": price, "n": 10}
