@@ -15,9 +15,27 @@ Source only. Do not merge, deploy, restart, score holdout, or activate Trend R3.
 | **Activation** | Still blocked. `main()` prints `NOT_ACTIVATED` and writes nothing. A future start date would be the last ineligible session. The first eligible entry is the open after the first signal bar strictly after that date. |
 | **Lookahead** | Frozen `trend_shadow.py` lines 21–22 were not edited and holdout was not scored. Synthetic impact is in the PR. Real discovery CSVs are not in this repo, so the market frequency is UNVERIFIED. |
 | **JSONL** | A malformed line or a key stored twice raises `ValueError` and appends nothing. |
-| **Tests** | `.venv/bin/python -m pytest -q` (Python 3.13.15): 9469 passed, 8 skipped, 0 failed. `tests/test_trend_variants_shadow.py`: 28 passed. Pandas emits a NumPy timedelta deprecation while session dates are walked. The other warnings are the existing Starlette and push-relay deprecations. |
+| **Tests** | After merging current `main` so the PR can run CI: `.venv/bin/python -m pytest -q` (Python 3.13.15): 9476 passed, 8 skipped, 0 failed. `tests/test_trend_variants_shadow.py`: 28 passed. Pandas emits a NumPy timedelta deprecation while session dates are walked. The other warnings are the existing Starlette and push-relay deprecations. |
 | **Review fail** | The first validator rejected the real discovery files: historical rows on or after the seam, holiday gaps, and roots that do not share one date set. Those are now filtered or checked per root. `VARIANTS_START` stays None. Frozen files were not edited. |
 | **NEXT** | Independent re-review of the new exact PR head against the real discovery files. Do not merge, deploy, or set `VARIANTS_START`. The prior review does not carry over. Real CSV frequency of the frozen contract-selection difference remains UNVERIFIED. |
+
+## Batch 5 — 2026-12-07 options bar pipeline
+
+Options lane only. No merge, deploy, restart, `.env`, credential, trading-state, or execution-authority change. Base `main` `a84d433651fd64a64918354a9038b5f6a96c6fba`. Independent review is still required. Do not merge from this note.
+
+| Finding | Status | Where |
+|---|---|---|
+| NYSE early-close rules and 2025-01-09 closure | FIXED — PENDING REVIEW on this docs head. Code commit `41702807487e772b4b38108c681889f775637a14` has green `tests` and `handoff-fields`. | PR #1296 |
+| 2019-2028 calendar parity | VERIFIED against the NYSE Group calendars. No unverified date was closed. | same PR |
+| Blank symbol list after normalization | FIXED — PENDING REVIEW. Head `a6525079bfbd8bd00a61fd9e4893bf0bc6050c27`. `tests` and `handoff-fields` passed. | PR #1297 |
+| Live bar-context construction consolidation | BLOCKED | `multisetup_scanner.py` and `bar_context.py` left duplicated |
+| Trend, prior-daily, and structure-level consolidation | BLOCKED | timezone and input differences; not merged |
+| Alpaca calendar request batching | NOT REPRODUCIBLE | per-day fetch left as the fail-closed cache |
+| Developing-hourly labeling | BLOCKED | relabeling would change alignment classification |
+
+Local full suite on the code commits, from `requirements.lock` plus dev-only pytest/pandas: calendar branch `9461 passed, 8 skipped`; blank-symbol branch `9456 passed, 8 skipped`. This section is documentation. Re-check CI on the commit that adds it before treating the #1296 head as review-ready.
+
+**NEXT:** Independent review of #1296 and #1297 at their exact heads. Do not merge, deploy, or score.
 
 ## Previous — 2026-11-11 docs-only current-state refresh
 
