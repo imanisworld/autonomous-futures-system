@@ -15,7 +15,7 @@ from research.trend_r3_forward import trend_variants_shadow as mod
 
 EXPECTED_HASHES = {
     "trend_shadow.py": "764b6c23342894b4650c0efefd800521dc30924e1685d18005dae94d6bf95490",
-    "shadow_daily.py": "038a8588a69cf4b38ee435e05bdad84f0efff9ec1160ed8f95bce3de74768db0",
+    "shadow_daily.py": "ea9456735b7ade7d9867e49e55dd1816a7d06e9ec4be20105fc020ad2a4b54be",
     "FROZEN_RULES_R3.md": "5b00285c5d973c183a453092a3137b4a53229a20d2783d49ed5c1fb6b53332af",
     "va_predict.py": "6afeac36129f887455c4b1bdf178754e7a3c79209693b82ffac10f6374264950",
     "vc_predict.py": "a450da2bdb00e53f3ef40fb849192d48d204c7aff25af452ca212cae38df285f",

@@ -877,3 +877,118 @@ def test_e4_does_not_notify_a_trade_that_was_not_written(tmp_path):
     finally:
         e4_fomc.get_bars, e4_fomc.e4 = orig_fetch, orig_e4
     assert notes == [] and log.new == [] and log.held == []
+
+
+# ---------- QA AFS-0871: unterminated last line, unreadable lines reported every run ----------
+def _recs(p):
+    out = []
+    for l in open(p):
+        try:
+            out.append(json.loads(l))
+        except Exception:
+            out.append(None)
+    return out
+
+
+def test_flush_after_valid_last_line_without_newline_keeps_both_readable(tmp_path):
+    p = tmp_path / "log.jsonl"
+    first = dict(ts_et="R0", key="a", type="status")
+    p.write_text(json.dumps(first))  # valid record, no trailing newline
+    log = SL.RevisionLog(str(p), "R1")
+    assert log.unreadable == 0
+    log.add("b", type="status")
+    log.flush()
+    recs = _recs(p)
+    assert None not in recs and [r["key"] for r in recs] == ["a", "b"]
+    assert set(SL.latest_by_key(str(p))) == {"a", "b"}
+    assert SL.RevisionLog(str(p), "R2").unreadable == 0
+
+
+def test_flush_after_truncated_last_line_keeps_first_new_record_readable(tmp_path):
+    p = tmp_path / "log.jsonl"
+    good = json.dumps(dict(ts_et="R0", key="a", type="status")) + "\n"
+    trunc = json.dumps(dict(ts_et="R0", key="cut", type="status"))[:-12]  # no newline
+    p.write_text(good + trunc)
+    before = p.read_bytes()
+    log = SL.RevisionLog(str(p), "R1")
+    assert log.unreadable == 1
+    log.add("b", type="status"); log.add("c", type="status")
+    log.flush()
+    after = p.read_bytes()
+    assert after.startswith(before)  # nothing existing rewritten
+    recs = _recs(p)
+    assert [r["key"] for r in recs if r] == ["a", "b", "c"]
+    assert recs.count(None) == 1
+
+
+def test_flush_on_empty_or_missing_file_adds_no_leading_newline(tmp_path):
+    for name in ("missing.jsonl", "empty.jsonl"):
+        p = tmp_path / name
+        if name.startswith("empty"):
+            p.write_text("")
+        log = SL.RevisionLog(str(p), "R1"); log.add("a", type="status"); log.flush()
+        assert p.read_text().startswith("{")
+
+
+def _synthetic_driver_dir(tmp_path):
+    """Tiny synthetic daily bars for every root (no real market data), laid out like the discovery folder."""
+    import shutil
+    base = tmp_path / "disc"
+    sh = base / "shadow"
+    (sh / "data").mkdir(parents=True)
+    src = Path(SL.__file__).resolve().parent
+    for f in ("shadow_daily.py", "shadow_log.py", "trend_shadow.py", "e4_fomc.py"):
+        shutil.copy(src / f, sh / f)
+    days = pd.bdate_range("2025-06-02", "2026-12-11")
+    rows_old, rows_new = [], []
+    for root, px in (("MNQ", 20000.0), ("MES", 6000.0), ("M2K", 2300.0), ("MGC", 3000.0), ("MCL", 65.0)):
+        tk = root + "Z6"
+        for i, d in enumerate(days):
+            c = px * (1 + 0.05 * np.sin(i / 9.0) + 0.0004 * i)
+            row = dict(root=root, tk=tk, ts=int(d.value), o=round(c * 0.999, 4), h=round(c * 1.006, 4), l=round(c * 0.994, 4), c=round(c, 4), v=1000 + i)
+            (rows_old if d < pd.Timestamp("2025-11-01") else rows_new).append(row)
+    pd.DataFrame(rows_old).to_csv(base / "daily_r3.csv", index=False)
+    pd.DataFrame(rows_new).to_csv(sh / "data" / "daily_shadow.csv", index=False)
+    vd = pd.bdate_range("2026-06-01", "2026-12-11")
+    pd.DataFrame({"Date": vd.strftime("%Y-%m-%d"), "^VIX": 16 + np.sin(np.arange(len(vd)) / 5.0), "^VIX3M": 18.0}).to_csv(sh / "data" / "vix_recent.csv", index=False)
+    return sh
+
+
+def _run_driver(sh, day, hour):
+    import subprocess, sys
+    clock = (
+        "import sys,runpy,os,types,pandas,numpy,zoneinfo,datetime as _dt\n"
+        "y,m,d,hh=map(int,sys.argv[1:5]); sys.argv=['shadow_daily.py']\n"
+        "REAL=_dt.datetime\n"
+        "class FD(REAL):\n"
+        "    @classmethod\n"
+        "    def now(cls,tz=None):\n"
+        "        x=REAL(y,m,d,hh,0,0); return x.replace(tzinfo=tz) if tz else x\n"
+        "shim=types.ModuleType('datetime'); shim.__dict__.update({k:v for k,v in _dt.__dict__.items() if not k.startswith('__')}); shim.datetime=FD\n"
+        "sys.modules['datetime']=shim\n"
+        "sys.path.insert(0,os.getcwd())\n"
+        "runpy.run_path('shadow_daily.py',run_name='__main__')\n"
+    )
+    res = subprocess.run([sys.executable, "-B", "-c", clock, "2026", "12", str(day), str(hour)], cwd=sh, capture_output=True, text=True,
+                         env={"PATH": "/usr/bin:/bin", "HOME": str(sh)})
+    assert res.returncode == 0, res.stdout + res.stderr
+    return res.stdout
+
+
+def test_unreadable_line_is_reported_on_every_run_and_in_summary(tmp_path):
+    sh = _synthetic_driver_dir(tmp_path)
+    log = sh / "shadow_log.jsonl"
+    _run_driver(sh, 13, 20)  # first run writes the log
+    assert "UNREADABLE" not in (sh / "SUMMARY.md").read_text()
+    with open(log, "a") as f:
+        f.write("{damaged line\n")
+    bad_no = len(log.read_text().splitlines())
+    out1 = _run_driver(sh, 13, 21)
+    out2 = _run_driver(sh, 13, 22)  # second consecutive run, same day
+    for out in (out1, out2):
+        assert "UNREADABLE LOG LINES: 1 line(s)" in out and f"first at line {bad_no}" in out
+        assert "new entry/exit/roll events are HELD" in out
+    summ = (sh / "SUMMARY.md").read_text()
+    assert "UNREADABLE LOG LINES: 1" in summ and "HELD" in summ
+    written = [r for r in _recs(log) if r and r.get("type") == "problem" and "UNREADABLE LOG LINES" in r.get("detail", "")]
+    assert len(written) == 2  # one log line per run, not deduped

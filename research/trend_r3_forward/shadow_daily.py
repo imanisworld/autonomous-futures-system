@@ -73,7 +73,11 @@ for r in ['MES','MNQ']:
 addr(f"{H}|signal|{V.index[-1].date()}",rule=H,type='signal',vix_close_date=str(V.index[-1].date()),vix=round(float(V['^VIX'].iloc[-1]),2),
     vix3m=round(float(V['^VIX3M'].iloc[-1]),2),inverted=bool(V['^VIX'].iloc[-1]>V['^VIX3M'].iloc[-1]),
     note="research convention: a futures session labeled d uses the last VIX close dated before d")
-for p in problems: add(f"problem|{today}|{p}",type='problem',detail=p)
+_unreadable=rlog.unreadable_problem()
+if _unreadable: problems.append(_unreadable)   # every run, not deduped (QA AFS-0871 B2)
+for p in problems:
+    if p==_unreadable: add(f"problem|{TS}|{p}",type='problem',detail=p)   # keyed by run time so each run writes its own line
+    else: add(f"problem|{today}|{p}",type='problem',detail=p)
 rlog.flush()
 # ---------- SUMMARY ----------
 L=list(SLOG.latest_by_key(LOG).values())  # current version of each record (revisions applied, voided records removed)
@@ -92,5 +96,7 @@ lines.append(f"| E4 FOMC follow | MNQ/MES/M2K | {sum(1 for x in L if x.get('rule
 lines.append(f"\nNext FOMC decision day: {NEXT_FOMC or 'NONE ON FILE (list exhausted, extend FOMC_DAYS)'}.  E4 is evaluated by e4_fomc.py on that day's run (after 16:05 ET; 5m Polygon, Yahoo fallback).\n")
 lines.append("\nInterpretations: positions the trend rule already held at shadow start are taken over at the shadow-start open at a fresh price, keeping the rule's own trailing-stop anchor. H3 exits at the open after the first VIX<VIX3M close; at 20 held sessions it exits at the next open and re-enters at that open if still inverted (AFS-0220). Research date convention kept (one-session-later use of VIX close).\n")
 lines.append(f"\nHeld revisions pending review: {len(SLOG.held_pending(LOG))} (held items are not applied; see revision_held records and the HELD problem lines).\n")
+if rlog.unreadable:
+    lines.append(f"\nUNREADABLE LOG LINES: {rlog.unreadable} (first at line {rlog.first_unreadable}). New entry/exit/roll events are HELD and not notified until the log is repaired.\n")
 open('SUMMARY.md','w').writelines(lines)
 print('NEW_RECORDS',len(new)); print('NOTIFY',json.dumps(notify)); print('PROBLEMS',json.dumps(problems))

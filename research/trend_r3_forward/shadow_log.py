@@ -60,13 +60,15 @@ class RevisionLog:
     Readers must take the LAST line per key (see latest_by_key); a line with type 'revision_void' means the key is withdrawn."""
     def __init__(self,path,ts):
         self.path=path; self.ts=ts; self.latest={}; self.new=[]; self.revised=0; self.voided=0; self.held=[]; self.held_keys=set(); self.seen_keys=set(); self.void_blocked=[]; self.snap={}
-        self.unreadable=0
+        self.unreadable=0; self.first_unreadable=None
         if os.path.exists(path):
-            for l in open(path):
+            for n,l in enumerate(open(path),1):
                 if not l.strip(): continue
                 try:
                     rec=json.loads(l); self.latest[rec['key']]=rec; self.seen_keys.add(rec['key'])
-                except Exception: self.unreadable+=1   # a damaged line could hide a logged record or the newest label: new events are held
+                except Exception:
+                    self.unreadable+=1   # a damaged line could hide a logged record or the newest label: new events are held
+                    if self.first_unreadable is None: self.first_unreadable=n
         # snapshot BEFORE this run writes anything: newest logged label per (rule, instrument), and which instruments have any logged record
         self.seen_inst=set()
         for k,rec in self.latest.items():
@@ -122,7 +124,17 @@ class RevisionLog:
         rec=dict(ts_et=self.ts,key=key,type='revision_void',voids_type=prev.get('type'),rule=prev.get('rule'),instrument=prev.get('instrument'),
                  label=prev.get('bar_label') or prev.get('session_label'),reason=reason,revision=prev.get('revision',0)+1,supersedes_ts=prev['ts_et'])
         self.new.append(rec); self.latest[key]=rec; self.voided+=1; return True
+    def unreadable_problem(self):
+        """Problem text while the log has unreadable lines (None otherwise). Callers report it on EVERY run: new events stay held until the line is repaired."""
+        if not self.unreadable: return None
+        return (f"UNREADABLE LOG LINES: {self.unreadable} line(s) in {os.path.basename(self.path)} could not be read (first at line {self.first_unreadable}); "
+                "new entry/exit/roll events are HELD and not notified until this is repaired")
     def flush(self):
+        if self.new and os.path.exists(self.path) and os.path.getsize(self.path)>0:
+            with open(self.path,'rb') as g:
+                g.seek(-1,os.SEEK_END); last=g.read(1)
+            if last!=b'\n':   # unterminated last line: separate it so new records are not glued onto it (append only, nothing rewritten)
+                with open(self.path,'a') as f: f.write('\n')
         with open(self.path,'a') as f:
             for rec in self.new: f.write(json.dumps(rec,default=str)+'\n')
 def held_pending(path):
