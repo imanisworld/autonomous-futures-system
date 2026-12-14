@@ -389,3 +389,69 @@ def test_e4_run_day_paths():
 
 def test_e4_front_contract():
     assert E.front("2026-10-28") == "Z6" and E.front("2026-12-09") == "Z6" and E.front("2026-12-10") == "H7" and E.front("2027-03-17") == "M7"
+
+
+# ---------- Claude review of 4acdf6bb: skip-then-roll must not produce a silent unadjusted roll ----------
+def _skip_then_roll_frame(g7_last_close=111.0):
+    """G7 is current, then G7 stops printing while the older Z6 has volume (days skipped), then J7 takes over."""
+    days = pd.bdate_range("2026-11-02", periods=7)
+    rows = []
+
+    def add(tk, k, c, v):
+        rows.append(dict(root="MGC", tk=tk, date=days[k], o=c, h=c + 1, l=c - 1, c=c, v=v))
+
+    for k in range(7):
+        add("MGCZ6", k, 100 + k, 10 if k < 2 else 3000)
+        if k <= 2:
+            add("MGCG7", k, g7_last_close - (2 - k) * 0.5, 5000 if k < 2 else 100)
+        if k >= 4:
+            add("MGCJ7", k, 122 + k * 0.1, 8000)
+    return pd.DataFrame(rows)
+
+
+def test_skip_then_roll_adjusts_from_last_valid_close_of_current_contract():
+    TSH.CONT_PROBLEMS.clear()
+    S = TSH.cont("MGC", _skip_then_roll_frame())
+    assert list(S.tk) == ["MGCG7", "MGCG7", "MGCJ7", "MGCJ7"]
+    roll = S[S.roll]
+    assert len(roll) == 1 and roll.tk.iloc[0] == "MGCJ7"
+    assert not np.isnan(roll["diff"].iloc[0])
+    # J7 has no bar on G7's last day, so the gap is J7 open on the roll day minus G7's last valid close (111.0)
+    expected = 122.5 - 111.0
+    assert roll["diff"].iloc[0] == pytest.approx(expected)
+    assert S.adj.iloc[0] == pytest.approx(expected) and S.adj.iloc[1] == pytest.approx(expected)
+    assert S.adj.iloc[-1] == pytest.approx(0.0)
+    assert not S["diff"].isna().any() and not S.adj.isna().any()
+    assert TSH.CONT_PROBLEMS == []
+    # the adjusted series is continuous across the roll: no unadjusted 11.5 point jump in the adjusted closes
+    assert S.c.iloc[1] == pytest.approx(111.0 + expected)
+
+
+def test_skip_then_roll_uses_new_contract_close_on_the_same_day_when_it_exists():
+    frame = _skip_then_roll_frame()
+    days = pd.bdate_range("2026-11-02", periods=7)
+    extra = pd.DataFrame([dict(root="MGC", tk="MGCJ7", date=days[2], o=121.0, h=122.0, l=120.0, c=121.5, v=5)])
+    S = TSH.cont("MGC", pd.concat([frame, extra], ignore_index=True))
+    roll = S[S.roll]
+    assert len(roll) == 1 and roll["diff"].iloc[0] == pytest.approx(121.5 - 111.0)
+
+
+def test_last_valid_before_helper():
+    col = pd.Series([np.nan, np.nan, 5.0, np.nan])
+    assert TSH._last_valid_before(col, 2) is None
+    assert TSH._last_valid_before(col, 3) == 5.0
+    assert TSH._last_valid_before(col, 4) == 5.0
+
+
+def test_nan_roll_adjustment_never_becomes_zero_silently(monkeypatch):
+    """If a NaN diff ever reaches the adjustment step, cont() raises instead of filling 0."""
+    frame = _skip_then_roll_frame()
+    real = TSH._last_valid_before
+    monkeypatch.setattr(TSH, "_last_valid_before", lambda col, i: None)
+    # with no usable prior close the roll is refused (fail closed), so no NaN and a problem is recorded
+    TSH.CONT_PROBLEMS.clear()
+    S = TSH.cont("MGC", frame)
+    assert not S["diff"].isna().any()
+    assert TSH.CONT_PROBLEMS and "refused" in TSH.CONT_PROBLEMS[0]
+    assert "MGCJ7" not in set(S.tk)
+    monkeypatch.setattr(TSH, "_last_valid_before", real)

@@ -28,6 +28,7 @@ exp_last=max(lastbars.values())
 for r,d in lastbars.items():
     if d<exp_last: problems.append(f"{r} daily bar missing: last {d.date()} vs {exp_last.date()}")
 if (RUN_DATE-exp_last).days>4: problems.append(f"futures daily bars stale: newest {exp_last.date()}")
+for _cp in getattr(TSH,'CONT_PROBLEMS',[]): problems.append("continuous series: "+_cp)
 R='trend_daily_v1_R3'
 SLOG.log_trend(rlog,notify,problems,SS,lambda S,r: trend[r] if S is SS[r] else TSH.run(S,r),SD)
 # ---------- 2) E4 FOMC first-15m follow ----------

@@ -31,6 +31,10 @@ def bar_cutoff(now=None):
 def complete_bars(df,now=None): return df[df.date<bar_cutoff(now)]
 RUN_DATE=pd.Timestamp(datetime.datetime.now(ET).date())
 D=complete_bars(drop_stale_repeats(D))  # drop sessions that have not reached their 17:00 ET close
+CONT_PROBLEMS=[]  # roll adjustments that could not be computed (fail closed); shadow_daily.py logs them as problems
+def _last_valid_before(col,i):
+    """Last non-NaN value of a contract column strictly before row i, or None."""
+    v=col.iloc[:i].dropna(); return None if not len(v) else float(v.iloc[-1])
 def cont(r,frame=None):
     g=(D if frame is None else frame); g=g[g.root==r]; P=g.pivot_table(index='date',columns='tk',values=['o','h','l','c','v'])
     dates=P.index; cur=None; rows=[]
@@ -46,11 +50,27 @@ def cont(r,frame=None):
         rolled = cur is not None and new_!=cur
         diff = (P['c'][new_].iloc[i-1]-P['c'][cur].iloc[i-1]) if rolled else 0.0
         if rolled and np.isnan(diff): diff=P['o'][new_].iloc[i]-P['c'][cur].iloc[i-1]
+        if rolled and np.isnan(diff):
+            # A skipped day (current contract had no bar) leaves row i-1 empty for cur. Use cur's last valid close before today,
+            # against the new contract's close on the same day (or its open today if the new contract has no bar that day).
+            base=_last_valid_before(P['c'][cur],i)
+            if base is not None:
+                j=P['c'][cur].iloc[:i].last_valid_index(); jpos=P.index.get_loc(j)
+                other=P['c'][new_].iloc[jpos]
+                if np.isnan(other): other=P['o'][new_].iloc[i]
+                diff=other-base
+        if rolled and np.isnan(diff):
+            # fail closed: no valid adjustment. Refuse the roll; stay on cur if it traded today, else skip the day. Never use 0.
+            CONT_PROBLEMS.append(f"{r} {dt.date()}: roll {cur}->{new_} refused, no valid prior close to adjust the roll gap")
+            if cur in avail: new_=cur; rolled=False; diff=0.0
+            else: continue
         cur=new_
         rows.append(dict(date=dt,tk=cur,o=P['o'][cur].iloc[i],h=P['h'][cur].iloc[i],l=P['l'][cur].iloc[i],c=P['c'][cur].iloc[i],roll=rolled,diff=diff,
                          ro=P['o'][cur].iloc[i],rc=P['c'][cur].iloc[i]))
     S=pd.DataFrame(rows).set_index('date')
+    if S['diff'].isna().any(): raise ValueError(f"{r}: NaN roll adjustment; refusing to treat it as 0")
     adj=S['diff'][::-1].cumsum()[::-1].shift(-1).fillna(0)
+    if adj.isna().any(): raise ValueError(f"{r}: NaN back-adjustment")
     for k in 'ohlc': S[k]=S[k]+adj
     S['adj']=adj
     return S
