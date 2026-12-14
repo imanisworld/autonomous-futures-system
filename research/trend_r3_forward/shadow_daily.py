@@ -91,5 +91,6 @@ for r,h in hstate.items():
 lines.append(f"| E4 FOMC follow | MNQ/MES/M2K | {sum(1 for x in L if x.get('rule')=='E4_fomc_follow' and x.get('type')=='exit')} | ${sum(x.get('net_after_costs',0) for x in L if x.get('rule')=='E4_fomc_follow' and x.get('type')=='exit'):,.2f} | flat | - |\n")
 lines.append(f"\nNext FOMC decision day: {NEXT_FOMC or 'NONE ON FILE (list exhausted, extend FOMC_DAYS)'}.  E4 is evaluated by e4_fomc.py on that day's run (after 16:05 ET; 5m Polygon, Yahoo fallback).\n")
 lines.append("\nInterpretations: positions the trend rule already held at shadow start are taken over at the shadow-start open at a fresh price, keeping the rule's own trailing-stop anchor. H3 exits at the open after the first VIX<VIX3M close; at 20 held sessions it exits at the next open and re-enters at that open if still inverted (AFS-0220). Research date convention kept (one-session-later use of VIX close).\n")
+lines.append(f"\nHeld revisions pending review: {len(SLOG.held_pending(LOG))} (held items are not applied; see revision_held records and the HELD problem lines).\n")
 open('SUMMARY.md','w').writelines(lines)
 print('NEW_RECORDS',len(new)); print('NOTIFY',json.dumps(notify)); print('PROBLEMS',json.dumps(problems))

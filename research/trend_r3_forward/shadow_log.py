@@ -25,21 +25,31 @@ def fomc_status(days,today):
 
 # ---------- append-only log with revisions ----------
 META={'ts_et','key','revision','supersedes_ts','backfill'}
-# ---------- held price revisions (QA AFS-0865) ----------
-# A revision that changes a logged price field is NOT applied unless the record's label is on the reviewed allow-list. It is written as a
-# 'revision_held' record under its own key (held|<key>) so readers that take the last line per key keep the logged value, and it is listed
-# as a problem. Non-price changes, first writes and backfills of never-logged keys are unaffected.
+# ---------- held revisions (QA AFS-0865, AFS-0867) ----------
+# ANY payload change on an existing key is held, not applied, unless the record's label is on ACCEPT_REVISION_LABELS AND every changed
+# field is a price field (PRICE_FIELDS, exact names). A held change is written as a 'revision_held' record under its own key (held|<key>) so
+# readers that take the last line per key keep the logged value, and it is listed as a problem. Reinstating a voided key is always held.
+# A NEW entry/exit/roll key at a label older than the newest label already logged for that rule and instrument is held the same way.
+# First writes of new keys at or after that label, and backfills of never-logged signal/mark labels, are written as before.
 ACCEPT_REVISION_LABELS={'2026-11-25'}  # all roots; QA AFS-0865 cluster A: recomputed value is the completed Thanksgiving trade-date bar
-PRICE_FIELDS={'close_raw','fill_raw','entry_raw','exit_raw','open_raw','high_raw','low_raw','stop_next_session_raw','stop_next_raw',
-              'mark_net_after_costs','net_after_costs','trail_anchor_raw'}
-def _is_price_field(k): return k in PRICE_FIELDS or k.endswith('_raw') or k.startswith('stop') or 'net' in k or k in ('o','h','l','c')
-def price_changes(prev,rec):
-    """{field: (logged, recomputed)} for price-bearing fields whose value differs."""
+PRICE_FIELDS=frozenset({'close_raw','fill_raw','entry_raw','exit_raw','open_raw','high_raw','low_raw','stop_next_session_raw','stop_next_raw',
+                        'mark_net_after_costs','net_after_costs','trail_anchor_raw'})
+ACCEPT_VOID_KEYS=frozenset({'trend_daily_v1_R3|signal|MGC|2026-12-04'})  # the phantom MGC 12-04 signal (AFS-0861); every other void is reported, not written
+EVENT_TYPES=('entry','exit','roll')
+def payload_changes(prev,rec):
+    """{field: (logged, recomputed)} for every payload field whose value differs (all fields, not only price fields)."""
     out={}
     for k in (set(prev)|set(rec))-META:
-        if _is_price_field(k) and prev.get(k)!=rec.get(k): out[k]=(prev.get(k),rec.get(k))
+        if prev.get(k)!=rec.get(k): out[k]=(prev.get(k),rec.get(k))
     return out
+def price_changes(prev,rec): return {k:v for k,v in payload_changes(prev,rec).items() if k in PRICE_FIELDS}
+def _allowed_labels():
+    a=ACCEPT_REVISION_LABELS
+    return a if isinstance(a,(set,frozenset,list,tuple)) else frozenset()   # a bare string would match by substring: treat as empty (fail closed)
 def _label(rec): return rec.get('bar_label') or rec.get('session_label') or rec.get('date')
+def _instrument_of(key,rec):
+    if rec.get('instrument'): return rec.get('instrument')
+    parts=key.split('|'); return parts[2] if len(parts)>=4 else None
 def _norm(d): return json.loads(json.dumps(d,default=str))
 def _payload(rec): return {k:v for k,v in rec.items() if k not in META}
 class RevisionLog:
@@ -47,41 +57,72 @@ class RevisionLog:
     as a new line with the same key, revision=n+1 and supersedes_ts. Nothing already in the file is ever edited or removed.
     Readers must take the LAST line per key (see latest_by_key); a line with type 'revision_void' means the key is withdrawn."""
     def __init__(self,path,ts):
-        self.path=path; self.ts=ts; self.latest={}; self.new=[]; self.revised=0; self.voided=0; self.held=[]; self.held_keys=set(); self.seen_keys=set()
+        self.path=path; self.ts=ts; self.latest={}; self.new=[]; self.revised=0; self.voided=0; self.held=[]; self.held_keys=set(); self.seen_keys=set(); self.void_blocked=[]
         if os.path.exists(path):
             for l in open(path):
                 try: rec=json.loads(l); self.latest[rec['key']]=rec; self.seen_keys.add(rec['key'])
                 except Exception: pass
+    def _newest_logged_label(self,rule,inst):
+        """Newest label among records already in the log (not written this run) for this rule and instrument."""
+        best=None
+        for k,rec in self.latest.items():
+            if k.startswith('held|') or rec.get('rule')!=rule or _instrument_of(k,rec)!=inst: continue
+            lab=_label(rec)
+            if lab and (best is None or str(lab)>best): best=str(lab)
+        return best
     def add(self,key,revisable=False,backfill=False,**kw):
         rec=_norm(dict(ts_et=self.ts,key=key,**kw)); prev=self.latest.get(key)
         if prev is None:
+            if rec.get('type') in EVENT_TYPES and rec.get('rule'):
+                newest=self._newest_logged_label(rec.get('rule'),_instrument_of(key,rec)); lab=_label(rec)
+                if newest is not None and lab is not None and str(lab)<newest:
+                    self._hold(key,None,rec,{},lab,reason=f"new {rec.get('type')} at label {lab}, older than the newest logged label {newest} for this instrument; not written")
+                    return False
             if backfill: rec['backfill']=True
         else:
+            if prev.get('type')=='revision_void':
+                if not revisable: return False
+                self._hold(key,prev,rec,payload_changes(prev,rec),_label(rec) or prev.get('label'),reason='reinstatement of a voided key; not applied'); return False
             if not revisable or _payload(prev)==_payload(rec): return False
-            changes=price_changes(prev,rec); lab=_label(prev) or _label(rec)
-            if prev.get('type')!='revision_void' and changes and str(lab) not in ACCEPT_REVISION_LABELS:
+            changes=payload_changes(prev,rec); lab=_label(prev) or _label(rec)
+            lifted = str(lab) in _allowed_labels() and all(k in PRICE_FIELDS for k in changes)
+            if not lifted:
                 self._hold(key,prev,rec,changes,lab); return False
             rec['revision']=prev.get('revision',0)+1; rec['supersedes_ts']=prev['ts_et']; self.revised+=1
         self.new.append(rec); self.latest[key]=rec; self.seen_keys.add(key); return True
-    def _hold(self,key,prev,rec,changes,lab):
+    def _hold(self,key,prev,rec,changes,lab,reason='change to a logged record not allowed by the reviewed allow-list; logged value kept'):
         held_key='held|'+key
         payload={k:v for k,v in rec.items() if k not in META}
         old=self.latest.get(held_key)
         if old is not None and old.get('recomputed')==payload: return   # same held revision already recorded; do not repeat it every run
         h=dict(ts_et=self.ts,key=held_key,type='revision_held',held_key=key,rule=rec.get('rule'),instrument=rec.get('instrument'),label=lab,
-               reason='price revision not on the reviewed allow-list; logged value kept',
+               reason=reason,
                changed={k:{'logged':a,'recomputed':b} for k,(a,b) in changes.items()},recomputed=payload)
         if old is not None: h['revision']=old.get('revision',0)+1; h['supersedes_ts']=old['ts_et']
         self.new.append(h); self.latest[held_key]=h; self.held.append(h); self.held_keys.add(key)
     def void(self,key,reason):
         prev=self.latest.get(key)
         if prev is None or prev.get('type')=='revision_void': return False
+        if key not in ACCEPT_VOID_KEYS:
+            self.void_blocked.append(key); return False
         rec=dict(ts_et=self.ts,key=key,type='revision_void',voids_type=prev.get('type'),rule=prev.get('rule'),instrument=prev.get('instrument'),
                  label=prev.get('bar_label') or prev.get('session_label'),reason=reason,revision=prev.get('revision',0)+1,supersedes_ts=prev['ts_et'])
         self.new.append(rec); self.latest[key]=rec; self.voided+=1; return True
     def flush(self):
         with open(self.path,'a') as f:
             for rec in self.new: f.write(json.dumps(rec,default=str)+'\n')
+def held_pending(path):
+    """Held items still unresolved: held|<key> records whose key is still absent, still voided, or still differs from the held recomputed payload."""
+    last={}
+    for l in open(path):
+        try: rec=json.loads(l); last[rec['key']]=rec
+        except Exception: pass
+    out=[]
+    for k,h in last.items():
+        if not k.startswith('held|') or h.get('type')!='revision_held': continue
+        tgt=last.get(h.get('held_key'))
+        if tgt is None or tgt.get('type')=='revision_void' or _payload(tgt)!=h.get('recomputed'): out.append(h)
+    return out
 def latest_by_key(path):
     """Current version of every key, voided keys removed."""
     out={}
@@ -134,11 +175,15 @@ def log_trend(rlog,notify,problems,SS,run_fn,SD):
         if rec.get('rule')!=R or rec.get('type') not in ('entry','exit','roll','signal','mark') or k in cur: continue
         lab=rec.get('bar_label') or rec.get('session_label'); r=rec.get('instrument')
         if r in lastbar and lab and pd.Timestamp(SD)<=pd.Timestamp(lab)<=lastbar[r]: gone.append((k,lab))
+    blocked=[(k,lab) for k,lab in gone if k not in ACCEPT_VOID_KEYS]
+    for k,lab in blocked:
+        problems.append(f"NOT VOIDED {k}: label {lab} is not in the recomputed completed-bar series, but the key is not on ACCEPT_VOID_KEYS; logged record kept")
+    gone=[(k,lab) for k,lab in gone if k in ACCEPT_VOID_KEYS]
     if len(gone)>MAX_VOIDS_PER_RUN:
         problems.append(f"{len(gone)} trend log records no longer match the recomputed series; not voided automatically (limit {MAX_VOIDS_PER_RUN}), check the bar data")
     else:
         for k,lab in gone: rlog.void(k,f"label {lab} is not in the recomputed completed-bar series")
     for h in rlog.held:
-        problems.append(f"HELD price revision {h['held_key']} (label {h['label']}): "+'; '.join(f"{k} logged {v['logged']} vs recomputed {v['recomputed']}" for k,v in h['changed'].items()))
+        problems.append(f"HELD {h['held_key']} (label {h['label']}): {h['reason']}"+(': ' if h['changed'] else '')+'; '.join(f"{k} logged {v['logged']} vs recomputed {v['recomputed']}" for k,v in h['changed'].items()))
     if rlog.revised or rlog.voided or rlog.held:
         notify.append(f"Shadow log corrections this run: {rlog.revised} revised, {rlog.voided} voided, {len(rlog.held)} held (revision lines, nothing rewritten)")

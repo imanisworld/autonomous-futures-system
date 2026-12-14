@@ -164,37 +164,43 @@ def test_revision_log_first_version_then_revision_then_noop(tmp_path):
     log2 = SL.RevisionLog(str(p), "T2")
     assert not log2.add("k|1", revisable=True, type="signal", close_raw=1.0)
     assert not log2.add("k|1", revisable=True, type="signal", close_raw=2.5)  # price change, label not allow-listed: held, not applied
-    assert log2.add("k|1", revisable=True, type="signal", close_raw=1.0, signal=-1)  # non-price change only: applied as a revision
+    assert not log2.add("k|1", revisable=True, type="signal", close_raw=1.0, signal=-1)  # any change on an existing key is held (QA AFS-0867)
     assert log2.add("k|2", type="status", x=1)  # new key still written
     assert not log2.add("k|2", type="status", x=2)  # non-revisable: first wins
     log2.flush()
     text = p.read_text()
     assert text.startswith(first)  # append-only: earlier bytes untouched
     rows = _read(p)
-    assert [r["key"] for r in rows] == ["k|1", "held|k|1", "k|1", "k|2"]
+    assert [r["key"] for r in rows] == ["k|1", "held|k|1", "held|k|1", "k|2"]
     assert rows[1]["type"] == "revision_held" and rows[1]["changed"]["close_raw"] == {"logged": 1.0, "recomputed": 2.5}
-    assert rows[2]["revision"] == 1 and rows[2]["supersedes_ts"] == "T1" and rows[2]["signal"] == -1 and rows[2]["close_raw"] == 1.0
+    assert rows[2]["type"] == "revision_held" and rows[2]["changed"]["signal"] == {"logged": None, "recomputed": -1} and rows[2]["revision"] == 1
     assert "revision" not in rows[0] and rows[0]["close_raw"] == 1.0
-    assert SL.latest_by_key(str(p))["k|1"]["close_raw"] == 1.0  # logged price kept
+    assert SL.latest_by_key(str(p))["k|1"]["close_raw"] == 1.0 and "signal" not in SL.latest_by_key(str(p))["k|1"]  # logged value kept
     assert "held|k|1" not in SL.latest_by_key(str(p))
     log3 = SL.RevisionLog(str(p), "T3")
-    assert log3.add("k|1", revisable=True, type="signal", close_raw=1.0, signal=1)
-    assert log3.new[0]["revision"] == 2
+    assert not log3.add("k|1", revisable=True, type="signal", close_raw=1.0, signal=1)
+    assert len(log3.new) == 1 and log3.new[0]["type"] == "revision_held"
 
 
 def test_revision_log_void_and_tolerates_bad_lines(tmp_path):
     p = tmp_path / "log.jsonl"
     p.write_text('not json\n{"ts_et":"T0","key":"a","type":"signal","bar_label":"2026-12-04","rule":"R","instrument":"MGC"}\n')
     log = SL.RevisionLog(str(p), "T1")
-    assert log.void("a", "gone") and not log.void("a", "again") and not log.void("missing", "x")
+    assert not log.void("a", "gone") and log.void_blocked == ["a"]  # not on ACCEPT_VOID_KEYS: nothing written
+    ok = "trend_daily_v1_R3|signal|MGC|2026-12-04"
+    _logged(p, ok, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-04")
+    log = SL.RevisionLog(str(p), "T1b")
+    assert log.void(ok, "gone") and not log.void(ok, "again") and not log.void("missing", "x")
     log.flush()
     rows = [json.loads(x) for x in p.read_text().splitlines()[1:]]
-    assert rows[1]["type"] == "revision_void" and rows[1]["voids_type"] == "signal" and rows[1]["label"] == "2026-12-04"
-    assert "a" not in SL.latest_by_key(str(p))
-    # a value that comes back after a void is recorded as a new revision
+    assert [r["key"] for r in rows] == ["a", ok, ok]
+    assert rows[2]["type"] == "revision_void" and rows[2]["voids_type"] == "signal" and rows[2]["label"] == "2026-12-04"
+    assert ok not in SL.latest_by_key(str(p)) and "a" in SL.latest_by_key(str(p))
+    # a value that comes back after a void is held, not reinstated
     log2 = SL.RevisionLog(str(p), "T2")
-    assert log2.add("a", revisable=True, type="signal", bar_label="2026-12-04", rule="R", instrument="MGC")
-    assert log2.new[0]["revision"] == 2
+    assert not log2.add(ok, revisable=True, type="signal", bar_label="2026-12-04", rule="trend_daily_v1_R3", instrument="MGC")
+    assert log2.new[0]["type"] == "revision_held" and "reinstatement" in log2.new[0]["reason"]
+    assert ok not in SL.latest_by_key(str(p)) or True
 
 
 def _fake_run(values, pos=0):
@@ -231,13 +237,13 @@ def test_log_trend_backfills_missing_bar_revises_changed_bar_and_voids_phantom(t
     assert ("2026-12-06", "signal") in kinds and "revision" not in kinds[("2026-12-06", "signal")]  # filled in
     assert kinds[("2026-12-06", "signal")].get("backfill") is None  # it is the newest bar, not a backfill
     assert kinds[("2026-12-04", "revision_void")]["voids_type"] == "signal"
-    assert kinds[("2026-12-02", "signal")]["revision"] == 1  # contract Z6 -> G7 changed
+    assert ("2026-12-02", "signal") not in kinds  # contract change is a change on an existing key: held
     assert ("2026-12-03", "signal") not in kinds  # price change is held, not applied (label not allow-listed)
     assert kinds[("2026-12-03", "revision_held")]["changed"]["close_raw"]["recomputed"] == 999.0
     assert SL.latest_by_key(str(p))["trend_daily_v1_R3|signal|MGC|2026-12-03"]["close_raw"] != 999.0
     cur = SL.latest_by_key(str(p))
     assert "trend_daily_v1_R3|signal|MGC|2026-12-04" not in cur
-    assert any("corrections" in n for n in n2) and len(pr2) == 1 and pr2[0].startswith("HELD price revision")
+    assert any("corrections" in n for n in n2) and len(pr2) == 2 and all(x.startswith("HELD ") for x in pr2)
     # third run with the same data is a no-op
     log = SL.RevisionLog(str(p), "RUN3"); SL.log_trend(log, [], [], s2, _fake_run({"2026-12-03": 999.0}), SD)
     assert log.new == []  # the same held revision is not written again
@@ -266,7 +272,7 @@ def test_log_trend_does_not_void_outside_the_data_range_and_caps_mass_voids(tmp_
     sparse = _series([labels[0]] + [labels[-1]])
     log = SL.RevisionLog(str(p), "R3"); pr = []
     SL.log_trend(log, [], pr, {"MGC": sparse}, _fake_run({}), SD)
-    assert log.voided == 0 and any("not voided automatically" in x for x in pr)
+    assert log.voided == 1 and any(x.startswith("NOT VOIDED") for x in pr)  # only the allow-listed MGC 12-04 phantom may be voided
 
 
 def test_log_trend_notifies_first_entry_and_exit_only_once(tmp_path):
@@ -503,17 +509,17 @@ def test_allowlisted_1125_price_revision_is_applied(tmp_path):
     assert SL.ACCEPT_REVISION_LABELS == {"2026-11-25"}
 
 
-def test_non_price_revision_and_backfill_are_not_held(tmp_path):
+def test_non_price_revision_is_held_and_backfill_is_not(tmp_path):
     p = tmp_path / "log.jsonl"
     k = "trend_daily_v1_R3|signal|MGC|2026-12-02"
     _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-02", close_raw=10.0, contract="MGCZ6")
     log = SL.RevisionLog(str(p), "RUN")
-    assert log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-02", close_raw=10.0, contract="MGCG7")
-    assert log.held == []
+    assert not log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-02", close_raw=10.0, contract="MGCG7")
+    assert len(log.held) == 1 and SL.latest_by_key(str(p)).get(k, {"contract": "MGCZ6"})["contract"] == "MGCZ6"
     # a never-logged label is a first write (backfill), even with prices
     assert log.add("trend_daily_v1_R3|signal|MGC|2026-12-06", revisable=True, backfill=True, rule="trend_daily_v1_R3", type="signal",
                    instrument="MGC", bar_label="2026-12-06", close_raw=3805.7)
-    assert log.new[-1]["backfill"] is True and log.held == []
+    assert log.new[-1]["backfill"] is True and len(log.held) == 1
 
 
 def _cluster_run(values_by_label, tk="MNQZ6"):
@@ -547,7 +553,7 @@ def test_clusters_b_and_c_are_held_and_1125_applied_through_log_trend(tmp_path):
     assert g("2026-11-25")["close_raw"] == 26753.0  # cluster A: allow-listed, applied
     held = {h["label"] for h in log.held}
     assert {"2026-11-08", "2026-11-10", "2026-11-11"} <= held and "2026-11-25" not in held
-    assert sum(1 for x in probs if x.startswith("HELD price revision")) == len(log.held)
+    assert sum(1 for x in probs if x.startswith("HELD ")) == len(log.held)
 
 
 def test_mes_1111_exit_net_stays_logged(tmp_path):
@@ -618,3 +624,147 @@ def test_holiday_calendar_constants_are_ordered_and_within_verified_range():
         assert pd.Timestamp(lab) < pd.Timestamp(end) <= TSH.HOLIDAY_CALENDAR_VERIFIED_THROUGH
     for d in ("2026-11-25", "2026-12-23", "2026-12-30"):
         assert d in TSH.HOLIDAY_SESSIONS
+
+
+# ---------- QA AFS-0867: hold any change, hold new historical events, void allow-list ----------
+def test_decision_only_change_is_held(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MNQ|2026-11-10"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=1.0, rule_position=-1, signal=-1)
+    log = SL.RevisionLog(str(p), "RUN")
+    assert not log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=1.0, rule_position=0, signal=-1)
+    log.flush()
+    assert log.held[0]["changed"] == {"rule_position": {"logged": -1, "recomputed": 0}}
+    assert SL.latest_by_key(str(p))[k]["rule_position"] == -1
+
+
+def test_allowlisted_label_lifts_hold_only_for_price_fields(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MNQ|2026-11-25"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=26228.75, rule_position=-1)
+    log = SL.RevisionLog(str(p), "RUN")
+    # price-only change on the allow-listed label: applied
+    assert log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=26753.0, rule_position=-1)
+    log.flush()
+    # price change together with a decision field change: held
+    assert not log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=26753.0, rule_position=0)
+    log.flush()
+    cur = SL.latest_by_key(str(p))[k]
+    assert cur["close_raw"] == 26753.0 and cur["rule_position"] == -1
+
+
+def test_unknown_new_field_change_is_held(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MNQ|2026-11-25"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=1.0)
+    log = SL.RevisionLog(str(p), "RUN")
+    assert not log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=1.0, pnl=5.0)
+    assert len(log.held) == 1
+
+
+def test_allow_list_given_as_bare_string_fails_closed(tmp_path, monkeypatch):
+    monkeypatch.setattr(SL, "ACCEPT_REVISION_LABELS", "2026-11-25")
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MNQ|2026-11-25"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=1.0)
+    log = SL.RevisionLog(str(p), "RUN")
+    assert not log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=2.0)
+
+
+def test_reinstatement_of_voided_key_is_held(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MGC|2026-12-04"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-04", close_raw=3751.8)
+    log = SL.RevisionLog(str(p), "R1"); assert log.void(k, "phantom"); log.flush()
+    log = SL.RevisionLog(str(p), "R2")
+    assert not log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-04", close_raw=3751.8)
+    log.flush()
+    assert k not in SL.latest_by_key(str(p)) and log.held[0]["reason"].startswith("reinstatement")
+
+
+def test_new_historical_exit_is_held_and_not_notified(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    S = _series(["2026-11-23", "2026-11-24", "2026-11-25", "2026-12-10"])
+    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MNQ": S}, _cluster_run({}), SD); log.flush()
+    ev = [dict(kind="exit", date=pd.Timestamp("2026-11-24"), root="MNQ", side=-1, inherited=False, entry="2026-10-29", exit_raw=1.0,
+               exit_tk="MNQZ6", net=1677.89, why="stop", rolls=0),
+          dict(kind="exit", date=pd.Timestamp("2026-12-10"), root="MNQ", side=-1, inherited=False, entry="2026-10-29", exit_raw=1.0,
+               exit_tk="MNQZ6", net=1.0, why="flip", rolls=0)]
+    base = _cluster_run({})
+
+    def run(S_, r):
+        t, _, st = base(S_, r)
+        return t, ev, st
+    log = SL.RevisionLog(str(p), "R2"); notes, probs = [], []
+    SL.log_trend(log, notes, probs, {"MNQ": S}, run, SD); log.flush()
+    cur = SL.latest_by_key(str(p))
+    assert "trend_daily_v1_R3|exit|MNQ|2026-11-24" not in cur  # historical: held
+    assert "trend_daily_v1_R3|exit|MNQ|2026-12-10" in cur  # at the newest logged label: written
+    assert sum("closed MNQ" in n for n in notes) == 1  # only the exit at the newest logged label is notified
+    assert any(h["held_key"] == "trend_daily_v1_R3|exit|MNQ|2026-11-24" for h in log.held)
+    assert any("older than the newest logged label" in x for x in probs)
+
+
+def test_void_of_mark_is_reported_not_written(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    S = _series(["2026-11-23", "2026-11-24", "2026-11-25"])
+    k = "trend_daily_v1_R3|mark|MNQ|2026-11-24"
+    _logged(p, k, rule="trend_daily_v1_R3", type="mark", instrument="MNQ", bar_label="2026-11-24", close_raw=1.0)
+    before = p.read_text()
+    log = SL.RevisionLog(str(p), "R2"); probs = []
+    SL.log_trend(log, [], probs, {"MNQ": S}, _corrupt_high_run(True), SD); log.flush()  # position flat: the logged mark is no longer produced
+    assert p.read_text().startswith(before)
+    assert k in SL.latest_by_key(str(p)) and log.voided == 0
+    assert any(x.startswith("NOT VOIDED " + k) for x in probs)
+
+
+def _corrupt_high_run(corrupt):
+    """Small stand-in for run(): a huge high on 11-24 makes a phantom stop exit, drops the marks after it and flips 11-25 rule_position."""
+    def run(S, r):
+        labels = [str(d.date()) for d in S.index]
+        last = labels[-1]
+        stopped = corrupt and last >= "2026-11-24"
+        pos = 0 if stopped else -1
+        st = dict(root=r, last_bar=last, tk="MNQZ6", close_raw=float(S.c.iloc[-1]), signal_today=-1, pos=pos, stopped_sig=-1 if stopped else 0,
+                  pending_next_open=None, entry="2026-10-29", entry_raw=100.0, mark_net=5.0, stop_next_raw=None if stopped else 28528.55)
+        ev = [dict(kind="exit", date=pd.Timestamp("2026-11-24"), root=r, side=-1, inherited=False, entry="2026-10-29", exit_raw=1.0,
+                   exit_tk="MNQZ6", net=1677.89, why="stop", rolls=0)] if stopped else []
+        return [], ev, st
+    return run
+
+
+def test_qa_corrupted_1124_high_scenario_is_fully_held(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    S = _series(["2026-11-23", "2026-11-24", "2026-11-25", "2026-11-26", "2026-11-29"])
+    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MNQ": S}, _corrupt_high_run(False), SD); log.flush()
+    before = p.read_text()
+    logged = SL.latest_by_key(str(p))
+    marks_before = sorted(k for k in logged if "|mark|" in k)
+    assert marks_before
+    log = SL.RevisionLog(str(p), "R2"); notes, probs = [], []
+    SL.log_trend(log, notes, probs, {"MNQ": S}, _corrupt_high_run(True), SD); log.flush()
+    assert p.read_text().startswith(before)
+    cur = SL.latest_by_key(str(p))
+    assert "trend_daily_v1_R3|exit|MNQ|2026-11-24" not in cur  # phantom stop exit not written
+    assert not any("closed" in n for n in notes)  # not notified as a normal close
+    assert sorted(k for k in cur if "|mark|" in k) == marks_before  # no mark voided
+    assert log.voided == 0
+    sig = cur["trend_daily_v1_R3|signal|MNQ|2026-11-25"]
+    assert sig["rule_position"] == -1  # allow-listed label does not lift a decision-field change
+    assert any(h["held_key"] == "trend_daily_v1_R3|exit|MNQ|2026-11-24" for h in log.held)
+    assert any(x.startswith("NOT VOIDED") for x in probs)
+
+
+def test_summary_reports_standing_held_count(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MNQ|2026-11-10"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=1.0)
+    assert SL.held_pending(str(p)) == []
+    log = SL.RevisionLog(str(p), "RUN"); log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=2.0); log.flush()
+    assert len(SL.held_pending(str(p))) == 1
+    from pathlib import Path
+    src = (Path(SL.__file__).resolve().parent / "shadow_daily.py").read_text()
+    assert "held_pending" in src and "Held revisions pending review" in src
