@@ -200,7 +200,7 @@ def test_revision_log_void_and_tolerates_bad_lines(tmp_path):
     log2 = SL.RevisionLog(str(p), "T2")
     assert not log2.add(ok, revisable=True, type="signal", bar_label="2026-12-04", rule="trend_daily_v1_R3", instrument="MGC")
     assert log2.new[0]["type"] == "revision_held" and "reinstatement" in log2.new[0]["reason"]
-    assert ok not in SL.latest_by_key(str(p)) or True
+    assert ok not in SL.latest_by_key(str(p))
 
 
 def _fake_run(values, pos=0):
@@ -288,6 +288,7 @@ def test_log_trend_notifies_first_entry_and_exit_only_once(tmp_path):
         t, _, st = base(S_, r)
         return t, ev, st
 
+    _logged(p, "trend_daily_v1_R3|signal|MGC|2026-12-01", rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-01", close_raw=99.0)
     log = SL.RevisionLog(str(p), "R1"); notes = []
     SL.log_trend(log, notes, [], {"MGC": S}, run, SD); log.flush()
     assert len(notes) == 2 and "opened long MGC" in notes[0] and "-$12.50" in notes[1]
@@ -334,7 +335,7 @@ def test_e4_fomc_module_is_in_repo_and_sits_beside_shadow_daily():
     text = (_DIR / "e4_fomc.py").read_text()
     assert "POLYGON_API_KEY" in text and "environ[" in text  # key read from the environment only, no literal
     # byte-identical to the running copy that was hash-reviewed on 2026-12-13
-    assert hashlib.sha256((_DIR / "e4_fomc.py").read_bytes()).hexdigest() == "f08e54227ea3fd523738c10d0c173cc681b8d052ab7feab0000f5ca736d1eca4"
+    assert hashlib.sha256((_DIR / "e4_fomc.py").read_bytes()).hexdigest() == "aa522f4b259555c1341c22317a55d27866727370cd592844888420354362179a"
 
 
 def _synth_e4(day, up=True, crash=False):
@@ -682,28 +683,97 @@ def test_reinstatement_of_voided_key_is_held(tmp_path):
     assert k not in SL.latest_by_key(str(p)) and log.held[0]["reason"].startswith("reinstatement")
 
 
-def test_new_historical_exit_is_held_and_not_notified(tmp_path):
-    p = tmp_path / "log.jsonl"
-    SD = pd.Timestamp("2026-10-12")
-    S = _series(["2026-11-23", "2026-11-24", "2026-11-25", "2026-12-10"])
-    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MNQ": S}, _cluster_run({}), SD); log.flush()
-    ev = [dict(kind="exit", date=pd.Timestamp("2026-11-24"), root="MNQ", side=-1, inherited=False, entry="2026-10-29", exit_raw=1.0,
-               exit_tk="MNQZ6", net=1677.89, why="stop", rolls=0),
-          dict(kind="exit", date=pd.Timestamp("2026-12-10"), root="MNQ", side=-1, inherited=False, entry="2026-10-29", exit_raw=1.0,
-               exit_tk="MNQZ6", net=1.0, why="flip", rolls=0)]
+def _exit_ev(label, net=1.0, why="stop"):
+    return dict(kind="exit", date=pd.Timestamp(label), root="MNQ", side=-1, inherited=False, entry="2026-10-29", exit_raw=1.0,
+                exit_tk="MNQZ6", net=net, why=why, rolls=0)
+
+
+def _events_run(ev):
     base = _cluster_run({})
 
     def run(S_, r):
         t, _, st = base(S_, r)
         return t, ev, st
+    return run
+
+
+def _seed_signals(p, labels, root="MNQ"):
+    for lab in labels:
+        _logged(p, f"trend_daily_v1_R3|signal|{root}|{lab}", rule="trend_daily_v1_R3", type="signal", instrument=root, bar_label=lab, close_raw=1.0)
+
+
+def test_new_historical_exit_is_held_and_not_notified(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    S = _series(["2026-11-23", "2026-11-24", "2026-11-25", "2026-12-10"])
+    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MNQ": S}, _cluster_run({}), SD); log.flush()
     log = SL.RevisionLog(str(p), "R2"); notes, probs = [], []
-    SL.log_trend(log, notes, probs, {"MNQ": S}, run, SD); log.flush()
+    SL.log_trend(log, notes, probs, {"MNQ": S}, _events_run([_exit_ev("2026-11-24", 1677.89), _exit_ev("2026-12-10", 2362.57)]), SD); log.flush()
     cur = SL.latest_by_key(str(p))
-    assert "trend_daily_v1_R3|exit|MNQ|2026-11-24" not in cur  # historical: held
-    assert "trend_daily_v1_R3|exit|MNQ|2026-12-10" in cur  # at the newest logged label: written
-    assert sum("closed MNQ" in n for n in notes) == 1  # only the exit at the newest logged label is notified
-    assert any(h["held_key"] == "trend_daily_v1_R3|exit|MNQ|2026-11-24" for h in log.held)
-    assert any("older than the newest logged label" in x for x in probs)
+    assert "trend_daily_v1_R3|exit|MNQ|2026-11-24" not in cur  # older than the newest logged label: held
+    assert "trend_daily_v1_R3|exit|MNQ|2026-12-10" not in cur  # AT the newest logged label: held too
+    assert not any("closed MNQ" in n for n in notes)
+    held = {h["held_key"] for h in log.held}
+    assert {"trend_daily_v1_R3|exit|MNQ|2026-11-24", "trend_daily_v1_R3|exit|MNQ|2026-12-10"} <= held
+    assert sum("not after the newest label" in x for x in probs) == 2
+
+
+def test_new_event_at_boundary_label_is_held_for_entry_exit_and_roll(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    S = _series(["2026-12-08", "2026-12-09", "2026-12-10"])
+    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MNQ": S}, _cluster_run({}), SD); log.flush()
+    ev = [dict(kind="entry", date=pd.Timestamp("2026-12-10"), root="MNQ", side=1, inherited=False, entry_raw=1.0, entry_tk="MNQZ6"),
+          _exit_ev("2026-12-10"),
+          dict(kind="roll", date=pd.Timestamp("2026-12-09"), root="MNQ", to_tk="MNQH7")]
+    log = SL.RevisionLog(str(p), "R2"); notes = []
+    SL.log_trend(log, notes, [], {"MNQ": S}, _events_run(ev), SD); log.flush()
+    cur = SL.latest_by_key(str(p))
+    for k in ("entry|MNQ|2026-12-10", "exit|MNQ|2026-12-10", "roll|MNQ|2026-12-09"):
+        assert "trend_daily_v1_R3|" + k not in cur
+    assert len(log.held) == 3 and not any("MNQ" in n and "corrections" not in n for n in notes)
+
+
+def test_new_event_with_no_prior_log_is_held_and_not_notified(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    S = _series(["2026-12-08", "2026-12-09", "2026-12-10"])
+    log = SL.RevisionLog(str(p), "R1"); notes, probs = [], []
+    SL.log_trend(log, notes, probs, {"MNQ": S}, _events_run([_exit_ev("2026-12-10")]), SD); log.flush()
+    assert "trend_daily_v1_R3|exit|MNQ|2026-12-10" not in SL.latest_by_key(str(p))
+    assert not any("closed MNQ" in n for n in notes) and any("no prior logged record" in x for x in probs)
+    # signals are still written on a first run (only entry/exit/roll events are held)
+    assert "trend_daily_v1_R3|signal|MNQ|2026-12-10" in SL.latest_by_key(str(p))
+
+
+def test_run_day_legitimate_entry_and_exit_above_snapshot_go_through_and_notify(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    S0 = _series(["2026-12-08", "2026-12-09"])
+    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MNQ": S0}, _cluster_run({}), SD); log.flush()  # newest logged label before this run: 2026-12-09
+    S = _series(["2026-12-08", "2026-12-09", "2026-12-10"])  # today's run sees the new 12-10 bar
+    ev = [dict(kind="entry", date=pd.Timestamp("2026-12-10"), root="MNQ", side=1, inherited=False, entry_raw=1.0, entry_tk="MNQZ6"),
+          _exit_ev("2026-12-10", -12.5)]
+    log = SL.RevisionLog(str(p), "R2"); notes = []
+    SL.log_trend(log, notes, [], {"MNQ": S}, _events_run(ev), SD); log.flush()
+    cur = SL.latest_by_key(str(p))
+    assert "trend_daily_v1_R3|entry|MNQ|2026-12-10" in cur and "trend_daily_v1_R3|exit|MNQ|2026-12-10" in cur
+    assert any("opened long MNQ" in n for n in notes) and any("closed MNQ" in n for n in notes)
+    assert log.held == []
+    # a flip pair on the same new label is fine even though the entry was written earlier in this same run (snapshot is from before the run)
+    log = SL.RevisionLog(str(p), "R3"); notes = []
+    SL.log_trend(log, notes, [], {"MNQ": S}, _events_run(ev), SD)
+    assert notes == [] and log.new == []
+
+
+def test_snapshot_is_taken_before_this_runs_writes(tmp_path):
+    p = tmp_path / "log.jsonl"
+    _seed_signals(p, ["2026-12-09"])
+    log = SL.RevisionLog(str(p), "R1")
+    assert log.snap[("trend_daily_v1_R3", "MNQ")] == "2026-12-09"
+    log.add("trend_daily_v1_R3|signal|MNQ|2026-12-10", revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-12-10", close_raw=1.0)
+    assert log.snap[("trend_daily_v1_R3", "MNQ")] == "2026-12-09"
+    assert log.add("trend_daily_v1_R3|exit|MNQ|2026-12-10", revisable=True, rule="trend_daily_v1_R3", type="exit", instrument="MNQ", session_label="2026-12-10")
 
 
 def test_void_of_mark_is_reported_not_written(tmp_path):
@@ -768,3 +838,42 @@ def test_summary_reports_standing_held_count(tmp_path):
     from pathlib import Path
     src = (Path(SL.__file__).resolve().parent / "shadow_daily.py").read_text()
     assert "held_pending" in src and "Held revisions pending review" in src
+
+
+def test_event_without_rule_field_is_still_checked_against_snapshot(tmp_path):
+    p = tmp_path / "log.jsonl"
+    _logged(p, "trend_daily_v1_R3|signal|MNQ|2026-12-10", rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-12-10")
+    log = SL.RevisionLog(str(p), "R2")
+    assert log.add("trend_daily_v1_R3|exit|MNQ|2026-12-10", revisable=True, type="exit", instrument="MNQ", session_label="2026-12-10") is False
+    assert "trend_daily_v1_R3|exit|MNQ|2026-12-10" not in log.latest
+
+
+def test_unreadable_log_line_holds_new_events(tmp_path):
+    p = tmp_path / "log.jsonl"
+    _logged(p, "trend_daily_v1_R3|signal|MNQ|2026-12-09", rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-12-09")
+    with open(p, "a") as f:
+        f.write("{damaged line\n")
+    log = SL.RevisionLog(str(p), "R2")
+    assert log.unreadable == 1
+    assert log.add("trend_daily_v1_R3|exit|MNQ|2026-12-10", revisable=True, rule="trend_daily_v1_R3", type="exit", instrument="MNQ", session_label="2026-12-10") is False
+    assert any("could not be read" in h["reason"] for h in log.held)
+
+
+def test_e4_does_not_notify_a_trade_that_was_not_written(tmp_path):
+    import datetime
+    e4_fomc = E
+    p = tmp_path / "log.jsonl"
+    day = "2026-12-09"
+    for r in e4_fomc.ROOTS:
+        for t in ("entry", "exit"):
+            _logged(p, f"E4_fomc_follow|{t}|{r}|{day}", rule="E4_fomc_follow", type=t, instrument=r, date=day)
+    log = SL.RevisionLog(str(p), "R2")
+    notes = []
+    orig_fetch, orig_e4 = e4_fomc.get_bars, e4_fomc.e4
+    try:
+        e4_fomc.get_bars = lambda r, d: (object(), "test", [])
+        e4_fomc.e4 = lambda b, r, d: dict(side=1, fill=1.0, stop=0.5, atr=1.0, exit_px=2.0, why="close_15:55", net_after_costs=5.0, risk=1.0)
+        e4_fomc.run_day(day, [day], lambda key, **kw: log.add(key, **kw), notes, [], now=datetime.datetime(2026, 12, 9, 17, 0))
+    finally:
+        e4_fomc.get_bars, e4_fomc.e4 = orig_fetch, orig_e4
+    assert notes == [] and log.new == [] and log.held == []

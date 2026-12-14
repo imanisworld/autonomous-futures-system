@@ -77,6 +77,7 @@ def run_day(day,fomc_days,add,notify,problems,fetch=get_bars,now=None):
         if b is None: problems.append(f"E4 {r} {day}: no 5m data ({'; '.join(errs)})"); continue
         x=e4(b,r,day)
         if 'skip' in x: add(f"{R}|skip|{r}|{day}",rule=R,type='skip',instrument=r,date=day,reason=x['skip'],source=src); continue
-        add(f"{R}|entry|{r}|{day}",rule=R,type='entry',instrument=r,date=day,time_et='14:15',side=x['side'],fill=x['fill'],stop=x['stop'],atr=x['atr'],source=src)
-        add(f"{R}|exit|{r}|{day}",rule=R,type='exit',instrument=r,date=day,why=x['why'],fill=x['exit_px'],net_after_costs=x['net_after_costs'],risk=x['risk'],source=src,fallback_errors=errs or None)
+        w_in=add(f"{R}|entry|{r}|{day}",rule=R,type='entry',instrument=r,date=day,time_et='14:15',side=x['side'],fill=x['fill'],stop=x['stop'],atr=x['atr'],source=src)
+        w_out=add(f"{R}|exit|{r}|{day}",rule=R,type='exit',instrument=r,date=day,why=x['why'],fill=x['exit_px'],net_after_costs=x['net_after_costs'],risk=x['risk'],source=src,fallback_errors=errs or None)
+        if not (w_in or w_out): continue   # already logged, or held by the log: do not notify a trade that was not written this run
         notify.append(f"FOMC rule {r}: {'long' if x['side']>0 else 'short'} at 14:15, exit {x['why']}, {'+' if x['net_after_costs']>=0 else '-'}${abs(x['net_after_costs']):,.2f} after costs ({src})")

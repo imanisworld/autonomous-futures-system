@@ -29,8 +29,10 @@ META={'ts_et','key','revision','supersedes_ts','backfill'}
 # ANY payload change on an existing key is held, not applied, unless the record's label is on ACCEPT_REVISION_LABELS AND every changed
 # field is a price field (PRICE_FIELDS, exact names). A held change is written as a 'revision_held' record under its own key (held|<key>) so
 # readers that take the last line per key keep the logged value, and it is listed as a problem. Reinstating a voided key is always held.
-# A NEW entry/exit/roll key at a label older than the newest label already logged for that rule and instrument is held the same way.
-# First writes of new keys at or after that label, and backfills of never-logged signal/mark labels, are written as before.
+# A NEW entry/exit/roll key is held the same way unless its label is strictly AFTER the newest label logged for that rule and instrument
+# when this run started (snapshot taken in RevisionLog.__init__, before this run writes anything) (QA AFS-0869). A rule and instrument with
+# no prior logged record, an event with no usable label, or a log with unreadable lines holds new events too (fail closed).
+# First writes of new signal/mark keys, and backfills of never-logged signal/mark labels, are written as before.
 ACCEPT_REVISION_LABELS={'2026-11-25'}  # all roots; QA AFS-0865 cluster A: recomputed value is the completed Thanksgiving trade-date bar
 PRICE_FIELDS=frozenset({'close_raw','fill_raw','entry_raw','exit_raw','open_raw','high_raw','low_raw','stop_next_session_raw','stop_next_raw',
                         'mark_net_after_costs','net_after_costs','trail_anchor_raw'})
@@ -57,26 +59,38 @@ class RevisionLog:
     as a new line with the same key, revision=n+1 and supersedes_ts. Nothing already in the file is ever edited or removed.
     Readers must take the LAST line per key (see latest_by_key); a line with type 'revision_void' means the key is withdrawn."""
     def __init__(self,path,ts):
-        self.path=path; self.ts=ts; self.latest={}; self.new=[]; self.revised=0; self.voided=0; self.held=[]; self.held_keys=set(); self.seen_keys=set(); self.void_blocked=[]
+        self.path=path; self.ts=ts; self.latest={}; self.new=[]; self.revised=0; self.voided=0; self.held=[]; self.held_keys=set(); self.seen_keys=set(); self.void_blocked=[]; self.snap={}
+        self.unreadable=0
         if os.path.exists(path):
             for l in open(path):
-                try: rec=json.loads(l); self.latest[rec['key']]=rec; self.seen_keys.add(rec['key'])
-                except Exception: pass
-    def _newest_logged_label(self,rule,inst):
-        """Newest label among records already in the log (not written this run) for this rule and instrument."""
-        best=None
+                if not l.strip(): continue
+                try:
+                    rec=json.loads(l); self.latest[rec['key']]=rec; self.seen_keys.add(rec['key'])
+                except Exception: self.unreadable+=1   # a damaged line could hide a logged record or the newest label: new events are held
+        # snapshot BEFORE this run writes anything: newest logged label per (rule, instrument), and which instruments have any logged record
+        self.seen_inst=set()
         for k,rec in self.latest.items():
-            if k.startswith('held|') or rec.get('rule')!=rule or _instrument_of(k,rec)!=inst: continue
+            if k.startswith('held|') or not rec.get('rule'): continue
+            i=(rec.get('rule'),_instrument_of(k,rec)); self.seen_inst.add(i)
             lab=_label(rec)
-            if lab and (best is None or str(lab)>best): best=str(lab)
-        return best
+            if lab and (i not in self.snap or str(lab)>self.snap[i]): self.snap[i]=str(lab)
     def add(self,key,revisable=False,backfill=False,**kw):
         rec=_norm(dict(ts_et=self.ts,key=key,**kw)); prev=self.latest.get(key)
         if prev is None:
-            if rec.get('type') in EVENT_TYPES and rec.get('rule'):
-                newest=self._newest_logged_label(rec.get('rule'),_instrument_of(key,rec)); lab=_label(rec)
-                if newest is not None and lab is not None and str(lab)<newest:
-                    self._hold(key,None,rec,{},lab,reason=f"new {rec.get('type')} at label {lab}, older than the newest logged label {newest} for this instrument; not written")
+            if rec.get('type') in EVENT_TYPES:
+                rule=rec.get('rule') or key.split('|')[0]
+                i=(rule,_instrument_of(key,rec)); newest=self.snap.get(i); lab=_label(rec)
+                why=None
+                if self.unreadable:
+                    why=f"new {rec.get('type')} at label {lab}, but {self.unreadable} log line(s) could not be read, so the logged history is not trusted; not written"
+                elif i not in self.seen_inst:
+                    why=f"new {rec.get('type')} at label {lab}, but this rule and instrument has no prior logged record; not written"
+                elif lab is None or newest is None:
+                    why=f"new {rec.get('type')} with no usable label or no dated prior record; not written"
+                elif str(lab)<=newest:
+                    why=f"new {rec.get('type')} at label {lab}, not after the newest label {newest} logged before this run for this instrument; not written"
+                if why:
+                    self._hold(key,None,rec,{},lab,reason=why)
                     return False
             if backfill: rec['backfill']=True
         else:
