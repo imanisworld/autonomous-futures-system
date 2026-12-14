@@ -937,8 +937,25 @@ def _synthetic_driver_dir(tmp_path):
     sh = base / "shadow"
     (sh / "data").mkdir(parents=True)
     src = Path(SL.__file__).resolve().parent
-    for f in ("shadow_daily.py", "shadow_log.py", "trend_shadow.py", "e4_fomc.py"):
+    for f in ("shadow_log.py", "trend_shadow.py", "e4_fomc.py"):
         shutil.copy(src / f, sh / f)
+    # shadow_daily.py checks three frozen files at absolute discovery-folder paths that exist only on the box.
+    # Point the test copy at placeholder files with matching hashes; the checked-in shadow_daily.py is not changed.
+    daily = (src / "shadow_daily.py").read_text()
+    frozen = {"candidates/trend_daily_v1/FROZEN_RULES_R3.md": "rules", "events/FROZEN_EVENTS.md": "events", "nonprice/FROZEN_NONPRICE.md": "nonprice"}
+    for rel, text in frozen.items():
+        real = "{BASE}/" + rel
+        assert "BASE='/workspace/afs-shared/discovery_2026-10-09'" in daily and "f'" + real + "':'" in daily
+        fake = tmp_path / "frozen" / Path(rel).name
+        fake.parent.mkdir(exist_ok=True)
+        fake.write_text(text)
+        daily = daily.replace("f'" + real + "':'", "'" + str(fake) + "':'")
+        old_hash = {"rules": "5b00285c5d973c183a453092a3137b4a53229a20d2783d49ed5c1fb6b53332af", "events": "a97f02407a6c2df2135d4170fb96c3d4ab94d101c0196a07479424616aee1ae4",
+                    "nonprice": "0829a8dfee63f3d7bdd2da33f5b460a3a7955cdaf7e0fa354800a9b6adfad2c0"}[text]
+        assert old_hash in daily
+        daily = daily.replace(old_hash, hashlib.sha256(text.encode()).hexdigest())
+    assert "{BASE}/" not in daily
+    (sh / "shadow_daily.py").write_text(daily)
     days = pd.bdate_range("2025-06-02", "2026-12-11")
     rows_old, rows_new = [], []
     for root, px in (("MNQ", 20000.0), ("MES", 6000.0), ("M2K", 2300.0), ("MGC", 3000.0), ("MCL", 65.0)):
