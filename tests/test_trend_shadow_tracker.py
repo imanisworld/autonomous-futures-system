@@ -163,19 +163,22 @@ def test_revision_log_first_version_then_revision_then_noop(tmp_path):
     first = p.read_text()
     log2 = SL.RevisionLog(str(p), "T2")
     assert not log2.add("k|1", revisable=True, type="signal", close_raw=1.0)
-    assert log2.add("k|1", revisable=True, type="signal", close_raw=2.5)  # corrected bar
+    assert not log2.add("k|1", revisable=True, type="signal", close_raw=2.5)  # price change, label not allow-listed: held, not applied
+    assert log2.add("k|1", revisable=True, type="signal", close_raw=1.0, signal=-1)  # non-price change only: applied as a revision
     assert log2.add("k|2", type="status", x=1)  # new key still written
     assert not log2.add("k|2", type="status", x=2)  # non-revisable: first wins
     log2.flush()
     text = p.read_text()
     assert text.startswith(first)  # append-only: earlier bytes untouched
     rows = _read(p)
-    assert [r["key"] for r in rows] == ["k|1", "k|1", "k|2"]
-    assert rows[1]["revision"] == 1 and rows[1]["supersedes_ts"] == "T1" and rows[1]["close_raw"] == 2.5
+    assert [r["key"] for r in rows] == ["k|1", "held|k|1", "k|1", "k|2"]
+    assert rows[1]["type"] == "revision_held" and rows[1]["changed"]["close_raw"] == {"logged": 1.0, "recomputed": 2.5}
+    assert rows[2]["revision"] == 1 and rows[2]["supersedes_ts"] == "T1" and rows[2]["signal"] == -1 and rows[2]["close_raw"] == 1.0
     assert "revision" not in rows[0] and rows[0]["close_raw"] == 1.0
-    assert SL.latest_by_key(str(p))["k|1"]["close_raw"] == 2.5
+    assert SL.latest_by_key(str(p))["k|1"]["close_raw"] == 1.0  # logged price kept
+    assert "held|k|1" not in SL.latest_by_key(str(p))
     log3 = SL.RevisionLog(str(p), "T3")
-    assert log3.add("k|1", revisable=True, type="signal", close_raw=3.0)
+    assert log3.add("k|1", revisable=True, type="signal", close_raw=1.0, signal=1)
     assert log3.new[0]["revision"] == 2
 
 
@@ -229,13 +232,15 @@ def test_log_trend_backfills_missing_bar_revises_changed_bar_and_voids_phantom(t
     assert kinds[("2026-12-06", "signal")].get("backfill") is None  # it is the newest bar, not a backfill
     assert kinds[("2026-12-04", "revision_void")]["voids_type"] == "signal"
     assert kinds[("2026-12-02", "signal")]["revision"] == 1  # contract Z6 -> G7 changed
-    assert kinds[("2026-12-03", "signal")]["close_raw"] == 999.0
+    assert ("2026-12-03", "signal") not in kinds  # price change is held, not applied (label not allow-listed)
+    assert kinds[("2026-12-03", "revision_held")]["changed"]["close_raw"]["recomputed"] == 999.0
+    assert SL.latest_by_key(str(p))["trend_daily_v1_R3|signal|MGC|2026-12-03"]["close_raw"] != 999.0
     cur = SL.latest_by_key(str(p))
     assert "trend_daily_v1_R3|signal|MGC|2026-12-04" not in cur
-    assert any("corrections" in n for n in n2) and not pr2
+    assert any("corrections" in n for n in n2) and len(pr2) == 1 and pr2[0].startswith("HELD price revision")
     # third run with the same data is a no-op
     log = SL.RevisionLog(str(p), "RUN3"); SL.log_trend(log, [], [], s2, _fake_run({"2026-12-03": 999.0}), SD)
-    assert log.new == []
+    assert log.new == []  # the same held revision is not written again
 
 
 def test_log_trend_backfills_old_unlogged_label_and_flags_it(tmp_path):
@@ -261,7 +266,7 @@ def test_log_trend_does_not_void_outside_the_data_range_and_caps_mass_voids(tmp_
     sparse = _series([labels[0]] + [labels[-1]])
     log = SL.RevisionLog(str(p), "R3"); pr = []
     SL.log_trend(log, [], pr, {"MGC": sparse}, _fake_run({}), SD)
-    assert log.voided == 0 and len(pr) == 1 and "not voided automatically" in pr[0]
+    assert log.voided == 0 and any("not voided automatically" in x for x in pr)
 
 
 def test_log_trend_notifies_first_entry_and_exit_only_once(tmp_path):
@@ -455,3 +460,161 @@ def test_nan_roll_adjustment_never_becomes_zero_silently(monkeypatch):
     assert TSH.CONT_PROBLEMS and "refused" in TSH.CONT_PROBLEMS[0]
     assert "MGCJ7" not in set(S.tk)
     monkeypatch.setattr(TSH, "_last_valid_before", real)
+
+
+# ---------- QA AFS-0865: held price revisions and holiday-aware cutoff ----------
+def _logged(p, key, **kw):
+    with open(p, "a") as f:
+        f.write(json.dumps(dict(ts_et="LOGGED", key=key, **kw)) + "\n")
+
+
+def test_price_revision_is_held_not_applied_and_recorded(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MNQ|2026-11-10"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=28445.0)
+    before = p.read_text()
+    log = SL.RevisionLog(str(p), "RUN")
+    assert not log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=28552.0)
+    log.flush()
+    assert p.read_text().startswith(before)
+    rows = _read(p)
+    assert rows[-1]["type"] == "revision_held" and rows[-1]["key"] == "held|" + k
+    assert rows[-1]["changed"]["close_raw"] == {"logged": 28445.0, "recomputed": 28552.0}
+    assert SL.latest_by_key(str(p))[k]["close_raw"] == 28445.0  # logged value stays current
+    # same held revision again: not repeated
+    log2 = SL.RevisionLog(str(p), "RUN2")
+    log2.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=28552.0)
+    assert log2.new == []
+    # a different recomputed value is recorded as a new held revision
+    log3 = SL.RevisionLog(str(p), "RUN3")
+    log3.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-10", close_raw=28500.0)
+    assert len(log3.new) == 1 and log3.new[0]["revision"] == 1
+
+
+def test_allowlisted_1125_price_revision_is_applied(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MNQ|2026-11-25"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=26228.75)
+    log = SL.RevisionLog(str(p), "RUN")
+    assert log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MNQ", bar_label="2026-11-25", close_raw=26753.0)
+    log.flush()
+    assert SL.latest_by_key(str(p))[k]["close_raw"] == 26753.0
+    assert _read(p)[-1]["revision"] == 1 and log.held == []
+    assert SL.ACCEPT_REVISION_LABELS == {"2026-11-25"}
+
+
+def test_non_price_revision_and_backfill_are_not_held(tmp_path):
+    p = tmp_path / "log.jsonl"
+    k = "trend_daily_v1_R3|signal|MGC|2026-12-02"
+    _logged(p, k, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-02", close_raw=10.0, contract="MGCZ6")
+    log = SL.RevisionLog(str(p), "RUN")
+    assert log.add(k, revisable=True, rule="trend_daily_v1_R3", type="signal", instrument="MGC", bar_label="2026-12-02", close_raw=10.0, contract="MGCG7")
+    assert log.held == []
+    # a never-logged label is a first write (backfill), even with prices
+    assert log.add("trend_daily_v1_R3|signal|MGC|2026-12-06", revisable=True, backfill=True, rule="trend_daily_v1_R3", type="signal",
+                   instrument="MGC", bar_label="2026-12-06", close_raw=3805.7)
+    assert log.new[-1]["backfill"] is True and log.held == []
+
+
+def _cluster_run(values_by_label, tk="MNQZ6"):
+    def run(S, r):
+        d = str(S.index[-1].date())
+        v = values_by_label.get(d, {})
+        st = dict(root=r, last_bar=d, tk=tk, close_raw=float(v.get("close", S.c.iloc[-1])), signal_today=-1, pos=-1, stopped_sig=0,
+                  pending_next_open=None, entry=str(S.index[0].date()), entry_raw=100.0, mark_net=v.get("mark", 0.0),
+                  stop_next_raw=v.get("stop", 1.0))
+        return [], [], st
+    return run
+
+
+def test_clusters_b_and_c_are_held_and_1125_applied_through_log_trend(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    labels = ["2026-11-06", "2026-11-08", "2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12", "2026-11-25", "2026-11-29"]
+    logged = {"2026-11-08": dict(stop=28856.9875), "2026-11-10": dict(close=28445.0), "2026-11-11": dict(close=28000.0),
+              "2026-11-25": dict(close=26228.75)}
+    recomputed = {"2026-11-08": dict(stop=28872.9625), "2026-11-10": dict(close=28552.0), "2026-11-11": dict(close=28100.0),
+                  "2026-11-25": dict(close=26753.0)}
+    S = _series(labels)
+    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MNQ": S}, _cluster_run(logged), SD); log.flush()
+    log = SL.RevisionLog(str(p), "R2"); probs = []
+    SL.log_trend(log, [], probs, {"MNQ": S}, _cluster_run(recomputed), SD); log.flush()
+    cur = SL.latest_by_key(str(p))
+    g = lambda lab, t="signal": cur[f"trend_daily_v1_R3|{t}|MNQ|{lab}"]
+    assert g("2026-11-10")["close_raw"] == 28445.0  # cluster B: logged value kept
+    assert g("2026-11-11")["close_raw"] == 28000.0
+    assert g("2026-11-08")["stop_next_session_raw"] == 28856.9875  # cluster C: logged stop kept
+    assert g("2026-11-25")["close_raw"] == 26753.0  # cluster A: allow-listed, applied
+    held = {h["label"] for h in log.held}
+    assert {"2026-11-08", "2026-11-10", "2026-11-11"} <= held and "2026-11-25" not in held
+    assert sum(1 for x in probs if x.startswith("HELD price revision")) == len(log.held)
+
+
+def test_mes_1111_exit_net_stays_logged(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-10-12")
+    k = "trend_daily_v1_R3|exit|MES|2026-11-11"
+    _logged(p, k, rule="trend_daily_v1_R3", type="exit", instrument="MES", session_label="2026-11-11", fill_raw=7616.5, net_after_costs=-315.46)
+    S = _series(["2026-11-10", "2026-11-11", "2026-11-12"])
+    ev = [dict(kind="exit", date=pd.Timestamp("2026-11-11"), root="MES", side=-1, inherited=False, entry="2026-11-10", exit_raw=7604.75,
+               exit_tk="MESZ6", net=-256.71, why="flip", rolls=0)]
+    base = _cluster_run({})
+
+    def run(S_, r):
+        t, _, st = base(S_, r)
+        return t, ev, st
+    log = SL.RevisionLog(str(p), "R2"); SL.log_trend(log, [], [], {"MES": S}, run, SD); log.flush()
+    assert SL.latest_by_key(str(p))[k]["net_after_costs"] == -315.46
+    assert any(h["held_key"] == k for h in log.held)
+
+
+@pytest.mark.parametrize(
+    "now,expected",
+    [
+        ((2026, 11, 26, 17, 33), "2026-11-25"),  # Thanksgiving Thursday evening: 11-25 bar still running (trade date Fri 11-27)
+        ((2026, 11, 27, 12, 0), "2026-11-25"),
+        ((2026, 11, 27, 16, 59), "2026-11-25"),
+        ((2026, 11, 27, 17, 0), "2026-11-27"),
+        ((2026, 12, 24, 12, 0), "2026-12-23"),  # Christmas Eve early close day: 12-23 bar held until 17:00
+        ((2026, 12, 24, 17, 0), "2026-12-24"),
+        ((2026, 12, 25, 18, 0), "2026-12-25"),
+        ((2026, 12, 31, 12, 0), "2026-12-30"),  # New Year's Eve
+        ((2026, 12, 31, 17, 0), "2026-12-31"),
+        ((2027, 1, 1, 18, 0), "2027-01-01"),
+        ((2027, 1, 18, 18, 0), "2027-01-17"),  # MLK Monday: Sunday 1-17 label booked to Tue 1-19
+        ((2027, 1, 19, 16, 0), "2027-01-17"),
+        ((2027, 1, 19, 17, 0), "2027-01-19"),
+        ((2027, 11, 25, 18, 0), "2027-11-24"),  # Thanksgiving 2027
+        ((2027, 11, 26, 17, 0), "2027-11-26"),
+        ((2027, 12, 23, 18, 0), "2027-12-23"),  # Christmas 2027 trade date Thu 12-23 closes 17:00 -> complete
+        ((2026, 12, 14, 10, 0), "2026-12-11"),  # normal Monday morning: Sunday label not complete until Monday 17:00
+        ((2026, 12, 14, 17, 30), "2026-12-14"),
+    ],
+)
+def test_holiday_aware_cutoff(now, expected):
+    assert TSH.bar_cutoff(datetime.datetime(*now, tzinfo=ET)) == pd.Timestamp(expected)
+
+
+def test_cutoff_past_calendar_end_fails_safe_and_logs_problem():
+    TSH.HOLIDAY_PROBLEMS.clear()
+    c = TSH.bar_cutoff(datetime.datetime(2028, 1, 4, 18, 0, tzinfo=ET))
+    assert c == pd.Timestamp("2028-01-03")  # newest label (1-03, closed 1-04 17:00) held back
+    assert TSH.HOLIDAY_PROBLEMS and "verified only through 2027-12-31" in TSH.HOLIDAY_PROBLEMS[0]
+    TSH.HOLIDAY_PROBLEMS.clear()
+
+
+def test_closed_trade_date_bars_are_dropped_and_reported():
+    TSH.HOLIDAY_PROBLEMS.clear()
+    df = pd.DataFrame({"date": pd.to_datetime(["2027-03-25", "2027-03-26", "2027-03-28", "2027-12-23", "2027-12-24"])})
+    out = TSH.drop_closed_trade_dates(df)
+    assert list(out.date.dt.strftime("%Y-%m-%d")) == ["2027-03-25", "2027-03-28", "2027-12-23"]
+    assert len(TSH.HOLIDAY_PROBLEMS) == 2
+    TSH.HOLIDAY_PROBLEMS.clear()
+    assert TSH.drop_closed_trade_dates(df.iloc[0:0]).empty
+
+
+def test_holiday_calendar_constants_are_ordered_and_within_verified_range():
+    for lab, end in TSH.HOLIDAY_SESSIONS.items():
+        assert pd.Timestamp(lab) < pd.Timestamp(end) <= TSH.HOLIDAY_CALENDAR_VERIFIED_THROUGH
+    for d in ("2026-11-25", "2026-12-23", "2026-12-30"):
+        assert d in TSH.HOLIDAY_SESSIONS

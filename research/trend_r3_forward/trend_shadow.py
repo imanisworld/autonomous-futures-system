@@ -22,15 +22,64 @@ def drop_stale_repeats(df):
     if not len(df): return df
     df=df.reset_index(drop=True); s=df.sort_values(['tk','date']); same=(s[['o','h','l','c','v']]==s.groupby('tk')[['o','h','l','c','v']].shift()).all(axis=1)
     return df[~same.reindex(df.index,fill_value=False)]
+# ---- CME holiday / early-close calendar (QA AFS-0865) ----
+# Source: CME Group "Holiday and Trading Hours", https://www.cmegroup.com/trading-hours.html (read 2026-12-13): the 2026 and 2027
+# "CME Globex Trading Schedule" tables and the "Holiday Notes" (trade-date booking). Only dates that page states are listed.
+# HOLIDAY_SESSIONS: label d (session-open date) -> the date whose 17:00 ET close ends that bar, for sessions CME books under a later trade
+# date or closes early. Completion is taken as 17:00 ET on that date even when the exchange closes earlier that day (conservative: never earlier).
+HOLIDAY_SESSIONS={
+    '2026-11-25':'2026-11-27',  # Thanksgiving 2026: orders after the Wed 11-25 pre-open are for trade date Fri 11-27 (no 11-26 label)
+    '2026-12-23':'2026-12-24',  # Christmas 2026: orders after the Wed 12-23 pre-open are for trade date Thu 12-24 (early close)
+    '2026-12-30':'2026-12-31',  # New Year 2027: orders after the Wed 12-30 pre-open are for trade date Thu 12-31
+    '2027-01-17':'2027-01-19',  # MLK 2027: after the Sun 1-17 pre-open -> trade date Tue 1-19
+    '2027-02-14':'2027-02-16',  # Presidents Day 2027: after the Sun 2-14 pre-open -> trade date Tue 2-16
+    '2027-05-30':'2027-06-01',  # Memorial Day 2027: after the Sun 5-30 pre-open -> trade date Tue 6-1
+    '2027-07-04':'2027-07-06',  # Independence Day 2027: after the Sun 7-4 pre-open -> trade date Tue 7-6
+    '2027-09-05':'2027-09-07',  # Labor Day 2027: after the Sun 9-5 pre-open -> trade date Tue 9-7
+    '2027-11-24':'2027-11-26',  # Thanksgiving 2027: after the Wed 11-24 pre-open -> trade date Fri 11-26
+    '2027-12-22':'2027-12-23',  # Christmas 2027: after the Wed 12-22 pre-open -> trade date Thu 12-23 (early close)
+    '2027-12-30':'2027-12-31',  # New Year 2028: after the Thu 12-30 pre-open -> trade date Fri 12-31
+}
+# CLOSED_TRADE_DATES: dates with no trading for that trade date; a bar carrying such a label is not a session and is dropped.
+CLOSED_TRADE_DATES={'2027-03-26':'Good Friday 2027: no trading for the Friday 3-26 trade date',
+                    '2027-12-24':'Christmas 2027: Friday 12-24 trade date'}
+HOLIDAY_CALENDAR_VERIFIED_THROUGH=pd.Timestamp('2027-12-31')  # last date covered by the CME 2027 schedule on that page
+HOLIDAY_PROBLEMS=[]
+def _close_time(day): return pd.Timestamp(day)+pd.Timedelta(hours=SESSION_CLOSE_HOUR)
+def label_complete_at(label):
+    """ET wall-clock time at which the bar labeled label is complete (naive ET)."""
+    label=pd.Timestamp(label).normalize()
+    end=HOLIDAY_SESSIONS.get(str(label.date()))
+    if end is not None: return _close_time(pd.Timestamp(end))
+    nxt=label+pd.Timedelta(days=1)
+    while nxt.weekday()>=5: nxt+=pd.Timedelta(days=1)   # Sunday label: session closes Monday 17:00 ET
+    return _close_time(nxt)
 def bar_cutoff(now=None):
-    """First bar label NOT yet complete. A daily bar labeled d is the session that opens d 18:00 ET and closes d+1 17:00 ET, so it is
-    complete only at or after 17:00 ET on d+1. Before 17:00 ET today the newest complete label is two days back (the one that closes today)."""
+    """First bar label NOT yet complete. A daily bar labeled d is the session that opens d 18:00 ET and normally closes d+1 17:00 ET, so it is
+    complete only at or after 17:00 ET on d+1. Before 17:00 ET today the newest complete label is two days back (the one that closes today).
+    Holiday sessions (HOLIDAY_SESSIONS) complete only at 17:00 ET on their trade-date close. Past HOLIDAY_CALENDAR_VERIFIED_THROUGH the
+    calendar is unknown: fail safe by also holding back the newest label, and record a problem."""
     now=datetime.datetime.now(ET) if now is None else now.astimezone(ET)
-    today=pd.Timestamp(now.date())
-    return today if now.hour>=SESSION_CLOSE_HOUR else today-pd.Timedelta(days=1)
+    now_naive=pd.Timestamp(now.replace(tzinfo=None)); today=pd.Timestamp(now.date())
+    c=today+pd.Timedelta(days=1)
+    while c>today-pd.Timedelta(days=15) and label_complete_at(c-pd.Timedelta(days=1))>now_naive: c-=pd.Timedelta(days=1)
+    if today>HOLIDAY_CALENDAR_VERIFIED_THROUGH:
+        msg=(f"CME holiday calendar verified only through {HOLIDAY_CALENDAR_VERIFIED_THROUGH.date()}; newest bar held back until the "
+             "calendar is extended from cmegroup.com")
+        if msg not in HOLIDAY_PROBLEMS: HOLIDAY_PROBLEMS.append(msg)
+        c=min(c,today-pd.Timedelta(days=1))
+    return c
+def drop_closed_trade_dates(df):
+    """Drop bars labeled with a trade date CME lists as closed (they are not sessions)."""
+    if not len(df): return df
+    bad=df.date.dt.strftime('%Y-%m-%d').isin(CLOSED_TRADE_DATES)
+    for d in sorted(set(df.date[bad].dt.strftime('%Y-%m-%d'))):
+        msg=f"bar labeled {d} dropped: {CLOSED_TRADE_DATES[d]}"
+        if msg not in HOLIDAY_PROBLEMS: HOLIDAY_PROBLEMS.append(msg)
+    return df[~bad]
 def complete_bars(df,now=None): return df[df.date<bar_cutoff(now)]
 RUN_DATE=pd.Timestamp(datetime.datetime.now(ET).date())
-D=complete_bars(drop_stale_repeats(D))  # drop sessions that have not reached their 17:00 ET close
+D=complete_bars(drop_closed_trade_dates(drop_stale_repeats(D)))  # drop sessions that have not reached their close (17:00 ET, holiday-aware)
 CONT_PROBLEMS=[]  # roll adjustments that could not be computed (fail closed); shadow_daily.py logs them as problems
 def _last_valid_before(col,i):
     """Last non-NaN value of a contract column strictly before row i, or None."""
