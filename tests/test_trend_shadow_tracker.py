@@ -1,0 +1,391 @@
+"""AFS-0861 tests: Trend R3 shadow tracker (contract picking at a roll, 17:00 ET cutoff, revision log, FOMC list, e4_fomc).
+
+Synthetic data only. No network, no VPS, no broker, and no MNQ bars dated 2026-06-29 or later.
+"""
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from research.trend_r3_forward import e4_fomc as E
+from research.trend_r3_forward import shadow_log as SL
+from research.trend_r3_forward import trend_variants_shadow as tvs
+
+TSH = tvs.trend_shadow
+_DIR = Path(TSH.__file__).resolve().parent
+ET = TSH.ET
+
+
+def _bars(tk, dates, vol, base=100.0, root="MGC"):
+    rows = []
+    for i, d in enumerate(dates):
+        c = base + i
+        rows.append(dict(root=root, tk=tk, date=pd.Timestamp(d), o=c - 0.5, h=c + 2, l=c - 2, c=c, v=vol[i] if hasattr(vol, "__len__") else vol))
+    return rows
+
+
+def _frame(rows):
+    return pd.DataFrame(rows)
+
+
+def _days(start, n):
+    return list(pd.bdate_range(start, periods=n))
+
+
+def _roll_frame(n=8):
+    """MGCZ6 is the big contract first; MGCG7 overtakes on volume from day 3. Both trade every day."""
+    days = _days("2026-11-23", n)
+    z = _bars("MGCZ6", days, [1000] * 3 + [10] * (n - 3), base=100.0)
+    g = _bars("MGCG7", days, [100] * 3 + [5000] * (n - 3), base=130.0)
+    return days, z, g
+
+
+def _order_ok(S):
+    o = list(S.tk.map(TSH.order))
+    return all(b >= a for a, b in zip(o, o[1:]))
+
+
+# ---------- finding 1 and 5: contract picking at a roll ----------
+def test_cont_rolls_forward_once_and_back_adjusts():
+    days, z, g = _roll_frame()
+    S = TSH.cont("MGC", _frame(z + g))
+    assert list(S.tk.iloc[:3]) == ["MGCZ6"] * 3
+    assert _order_ok(S)
+    assert int(S.roll.sum()) == 1
+    r = S[S.roll].index[0]
+    assert S.loc[r, "tk"] == "MGCG7"
+    gap = g[2]["c"] - z[2]["c"]  # prior-day close difference, new minus old
+    assert S.loc[r, "diff"] == pytest.approx(gap)
+    # additive back-adjustment: earlier bars are shifted by the roll gap, the last bars are raw
+    assert S.c.iloc[-1] == pytest.approx(g[-1]["c"])
+    assert S.c.iloc[0] == pytest.approx(z[1]["c"] + gap)
+
+
+def test_cont_never_rolls_back_when_only_an_older_contract_has_a_bar():
+    """The 2026-12-04 case: current contract (G7) has no bar that day, a stray bar exists for the older contract (Z6)."""
+    days, z, g = _roll_frame(10)
+    stray_day = days[6]
+    g_missing = [r for r in g if r["date"] != stray_day]
+    S = TSH.cont("MGC", _frame(z + g_missing))
+    assert stray_day not in S.index  # day skipped, not logged as an older contract
+    assert _order_ok(S)
+    assert int(S.roll.sum()) == 1
+    assert set(S.tk.iloc[4:]) == {"MGCG7"}
+
+
+def test_stale_repeat_bar_is_dropped_but_real_bars_stay():
+    days, z, g = _roll_frame(8)
+    stray = dict(z[-1]); stray["date"] = pd.Timestamp("2026-12-04")  # exact repeat of the previous Z6 row, new label
+    df = _frame(z + g + [stray])
+    out = TSH.drop_stale_repeats(df)
+    assert len(out) == len(df) - 1
+    assert not ((out.tk == "MGCZ6") & (out.date == pd.Timestamp("2026-12-04"))).any()
+    # rows that merely share a price but differ in volume are kept
+    near = dict(z[-1]); near["date"] = pd.Timestamp("2026-12-04"); near["v"] = near["v"] + 1
+    assert len(TSH.drop_stale_repeats(_frame(z + g + [near]))) == len(z) + len(g) + 1
+    # a different contract with identical numbers is not a repeat of this contract
+    other = dict(z[-1]); other["tk"] = "MGCJ7"; other["date"] = pd.Timestamp("2026-12-04")
+    assert len(TSH.drop_stale_repeats(_frame(z + g + [other]))) == len(z) + len(g) + 1
+    assert TSH.drop_stale_repeats(df.iloc[0:0]).empty
+
+
+def test_dec_4_stray_bar_end_to_end_cont_and_run():
+    """Z6 -> G7 roll long before, then a stray Z6 copy on a day G7 is missing, then G7 again. Series must stay on G7 with no phantom day."""
+    days = _days("2026-01-05", 140)
+    n = len(days)
+    z = _bars("MGCZ6", days[:120], [900] * 40 + [8] * 80, base=1000.0)  # thin old contract keeps printing bars after the roll
+    g = _bars("MGCG7", days[:], [50] * 40 + [9000] * (n - 40), base=1030.0)
+    stray_day = days[120]
+    g = [r for r in g if r["date"] != stray_day]
+    stray = dict(z[-1]); stray["date"] = stray_day  # stale copy of the older contract's previous bar
+    frame = _frame(z + g + [stray])
+    S = TSH.cont("MGC", frame)  # monotonic rule alone (stale-repeat filter not applied)
+    assert stray_day not in S.index
+    assert _order_ok(S) and int(S.roll.sum()) == 1
+    S2 = TSH.cont("MGC", TSH.drop_stale_repeats(frame))  # with the load-time filter the stray bar is gone before cont()
+    assert stray_day not in S2.index and days[121] in S2.index and _order_ok(S2) and int(S2.roll.sum()) == 1
+    assert len(S2) == len(S) + 1  # without the filter the day after the stray also has no usable prior-day volume and is skipped (fail safe)
+    assert S.tk.iloc[-1] == "MGCG7"
+    T, ev, st = TSH.run(S, "MGC")
+    assert [e for e in ev if e["kind"] == "roll" and e["to_tk"] == "MGCZ6"] == []
+    assert st["tk"] == "MGCG7" and st["last_bar"] == str(days[-1].date())
+    assert st["signal_today"] in (-1, 0, 1)
+
+
+def test_cont_without_frame_uses_module_data_and_is_backward_compatible_signature():
+    assert TSH.cont.__defaults__ == (None,)
+    assert TSH.cont("MGC", _frame(_bars("MGCG7", _days("2026-11-02", 5), 100))).tk.nunique() == 1
+
+
+# ---------- finding 4: 17:00 ET cutoff ----------
+@pytest.mark.parametrize(
+    "now,expected",
+    [
+        (datetime.datetime(2026, 12, 11, 16, 59, 59, tzinfo=ET), "2026-12-10"),  # EST, 1 s before the close
+        (datetime.datetime(2026, 12, 11, 17, 0, 0, tzinfo=ET), "2026-12-11"),
+        (datetime.datetime(2026, 12, 11, 17, 30, tzinfo=ET), "2026-12-11"),
+        (datetime.datetime(2026, 12, 11, 0, 5, tzinfo=ET), "2026-12-10"),
+        (datetime.datetime(2026, 12, 11, 22, 0, tzinfo=datetime.timezone.utc), "2026-12-11"),  # 17:00 EST given in UTC
+        (datetime.datetime(2026, 12, 11, 21, 59, 59, tzinfo=datetime.timezone.utc), "2026-12-10"),
+        (datetime.datetime(2026, 7, 10, 16, 59, tzinfo=ET), "2026-07-09"),  # EDT
+        (datetime.datetime(2026, 7, 10, 21, 0, tzinfo=datetime.timezone.utc), "2026-07-10"),  # 17:00 EDT
+    ],
+)
+def test_bar_cutoff_is_the_1700_et_close(now, expected):
+    assert TSH.bar_cutoff(now) == pd.Timestamp(expected)
+
+
+def test_complete_bars_before_and_after_the_close():
+    df = pd.DataFrame({"date": pd.to_datetime(["2026-12-08", "2026-12-09", "2026-12-10", "2026-12-11"])})
+    before = datetime.datetime(2026, 12, 11, 10, 0, tzinfo=ET)  # session labeled 12-10 closes today 17:00: still live
+    after = datetime.datetime(2026, 12, 11, 17, 30, tzinfo=ET)
+    assert list(TSH.complete_bars(df, before).date.dt.strftime("%Y-%m-%d")) == ["2026-12-08", "2026-12-09"]
+    assert list(TSH.complete_bars(df, after).date.dt.strftime("%Y-%m-%d")) == ["2026-12-08", "2026-12-09", "2026-12-10"]
+
+
+# ---------- finding 3: append-only log with revisions ----------
+def _read(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_revision_log_first_version_then_revision_then_noop(tmp_path):
+    p = tmp_path / "log.jsonl"
+    log = SL.RevisionLog(str(p), "T1")
+    assert log.add("k|1", revisable=True, type="signal", close_raw=1.0)
+    assert not log.add("k|1", revisable=True, type="signal", close_raw=1.0)  # same value: nothing written
+    log.flush()
+    first = p.read_text()
+    log2 = SL.RevisionLog(str(p), "T2")
+    assert not log2.add("k|1", revisable=True, type="signal", close_raw=1.0)
+    assert log2.add("k|1", revisable=True, type="signal", close_raw=2.5)  # corrected bar
+    assert log2.add("k|2", type="status", x=1)  # new key still written
+    assert not log2.add("k|2", type="status", x=2)  # non-revisable: first wins
+    log2.flush()
+    text = p.read_text()
+    assert text.startswith(first)  # append-only: earlier bytes untouched
+    rows = _read(p)
+    assert [r["key"] for r in rows] == ["k|1", "k|1", "k|2"]
+    assert rows[1]["revision"] == 1 and rows[1]["supersedes_ts"] == "T1" and rows[1]["close_raw"] == 2.5
+    assert "revision" not in rows[0] and rows[0]["close_raw"] == 1.0
+    assert SL.latest_by_key(str(p))["k|1"]["close_raw"] == 2.5
+    log3 = SL.RevisionLog(str(p), "T3")
+    assert log3.add("k|1", revisable=True, type="signal", close_raw=3.0)
+    assert log3.new[0]["revision"] == 2
+
+
+def test_revision_log_void_and_tolerates_bad_lines(tmp_path):
+    p = tmp_path / "log.jsonl"
+    p.write_text('not json\n{"ts_et":"T0","key":"a","type":"signal","bar_label":"2026-12-04","rule":"R","instrument":"MGC"}\n')
+    log = SL.RevisionLog(str(p), "T1")
+    assert log.void("a", "gone") and not log.void("a", "again") and not log.void("missing", "x")
+    log.flush()
+    rows = [json.loads(x) for x in p.read_text().splitlines()[1:]]
+    assert rows[1]["type"] == "revision_void" and rows[1]["voids_type"] == "signal" and rows[1]["label"] == "2026-12-04"
+    assert "a" not in SL.latest_by_key(str(p))
+    # a value that comes back after a void is recorded as a new revision
+    log2 = SL.RevisionLog(str(p), "T2")
+    assert log2.add("a", revisable=True, type="signal", bar_label="2026-12-04", rule="R", instrument="MGC")
+    assert log2.new[0]["revision"] == 2
+
+
+def _fake_run(values, pos=0):
+    """run_fn stand-in: state is a function of the last bar only (no strategy logic)."""
+    def run(S, r):
+        d = S.index[-1]
+        st = dict(root=r, last_bar=str(d.date()), tk=S.tk.iloc[-1], close_raw=float(values.get(str(d.date()), S.c.iloc[-1])), signal_today=1,
+                  pos=pos, stopped_sig=0, pending_next_open=None)
+        return [], [], st
+    return run
+
+
+def _series(labels, tk="MGCG7"):
+    idx = pd.to_datetime(labels)
+    return pd.DataFrame({"c": np.arange(len(idx), dtype=float) + 100, "tk": tk}, index=idx)
+
+
+def test_log_trend_backfills_missing_bar_revises_changed_bar_and_voids_phantom(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-12-01")
+    # first run: the old tracker saw 12-02, 12-03 and a phantom 12-04 (and missed the real 12-06 session)
+    s1 = {"MGC": _series(["2026-12-02", "2026-12-03", "2026-12-04"], tk="MGCZ6")}
+    log = SL.RevisionLog(str(p), "RUN1"); n1, pr1 = [], []
+    SL.log_trend(log, n1, pr1, s1, _fake_run({}), SD); log.flush()
+    assert {r["bar_label"] for r in _read(p)} == {"2026-12-02", "2026-12-03", "2026-12-04"}
+    before = p.read_text()
+    # second run: corrected series has 12-02, 12-03 (value changed), 12-06; no 12-04
+    s2 = {"MGC": _series(["2026-12-02", "2026-12-03", "2026-12-06"])}
+    log = SL.RevisionLog(str(p), "RUN2"); n2, pr2 = [], []
+    SL.log_trend(log, n2, pr2, s2, _fake_run({"2026-12-03": 999.0}), SD); log.flush()
+    assert p.read_text().startswith(before)  # nothing rewritten
+    rows = _read(p)[len(before.splitlines()):]
+    kinds = {(r["key"].split("|")[-1], r["type"]): r for r in rows}
+    assert ("2026-12-06", "signal") in kinds and "revision" not in kinds[("2026-12-06", "signal")]  # filled in
+    assert kinds[("2026-12-06", "signal")].get("backfill") is None  # it is the newest bar, not a backfill
+    assert kinds[("2026-12-04", "revision_void")]["voids_type"] == "signal"
+    assert kinds[("2026-12-02", "signal")]["revision"] == 1  # contract Z6 -> G7 changed
+    assert kinds[("2026-12-03", "signal")]["close_raw"] == 999.0
+    cur = SL.latest_by_key(str(p))
+    assert "trend_daily_v1_R3|signal|MGC|2026-12-04" not in cur
+    assert any("corrections" in n for n in n2) and not pr2
+    # third run with the same data is a no-op
+    log = SL.RevisionLog(str(p), "RUN3"); SL.log_trend(log, [], [], s2, _fake_run({"2026-12-03": 999.0}), SD)
+    assert log.new == []
+
+
+def test_log_trend_backfills_old_unlogged_label_and_flags_it(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-12-01")
+    s = {"MGC": _series(["2026-12-02", "2026-12-03", "2026-12-06"])}
+    log = SL.RevisionLog(str(p), "R1")
+    SL.log_trend(log, [], [], s, _fake_run({}), SD)
+    flags = {r["bar_label"]: r.get("backfill") for r in log.new}
+    assert flags == {"2026-12-02": True, "2026-12-03": True, "2026-12-06": None}
+
+
+def test_log_trend_does_not_void_outside_the_data_range_and_caps_mass_voids(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-12-01")
+    labels = [str(d.date()) for d in pd.bdate_range("2026-12-01", periods=30)]
+    log = SL.RevisionLog(str(p), "R1"); SL.log_trend(log, [], [], {"MGC": _series(labels)}, _fake_run({}), SD); log.flush()
+    # data feed truncated: only the first 3 bars come back; later labels are outside the covered range and are kept
+    log = SL.RevisionLog(str(p), "R2"); pr = []
+    SL.log_trend(log, [], pr, {"MGC": _series(labels[:3])}, _fake_run({}), SD)
+    assert log.voided == 0 and not pr
+    # a series that lost 25 interior labels is NOT voided automatically (cap), it raises a problem instead
+    sparse = _series([labels[0]] + [labels[-1]])
+    log = SL.RevisionLog(str(p), "R3"); pr = []
+    SL.log_trend(log, [], pr, {"MGC": sparse}, _fake_run({}), SD)
+    assert log.voided == 0 and len(pr) == 1 and "not voided automatically" in pr[0]
+
+
+def test_log_trend_notifies_first_entry_and_exit_only_once(tmp_path):
+    p = tmp_path / "log.jsonl"
+    SD = pd.Timestamp("2026-12-01")
+    S = _series(["2026-12-02", "2026-12-03"])
+    ev = [dict(kind="entry", date=pd.Timestamp("2026-12-02"), root="MGC", side=1, inherited=False, entry_raw=100.5, entry_tk="MGCG7"),
+          dict(kind="exit", date=pd.Timestamp("2026-12-03"), root="MGC", side=1, inherited=False, entry="2026-12-02", exit_raw=101.0,
+               exit_tk="MGCG7", net=-12.5, why="stop", rolls=0)]
+    base = _fake_run({})
+
+    def run(S_, r):
+        t, _, st = base(S_, r)
+        return t, ev, st
+
+    log = SL.RevisionLog(str(p), "R1"); notes = []
+    SL.log_trend(log, notes, [], {"MGC": S}, run, SD); log.flush()
+    assert len(notes) == 2 and "opened long MGC" in notes[0] and "-$12.50" in notes[1]
+    log = SL.RevisionLog(str(p), "R2"); notes = []
+    SL.log_trend(log, notes, [], {"MGC": S}, run, SD)
+    assert notes == []
+
+
+# ---------- finding 2: FOMC list ----------
+PUBLISHED_DECISION_DAYS = [
+    "2026-10-28", "2026-12-09",
+    "2027-01-27", "2027-03-17", "2027-04-28", "2027-06-09", "2027-07-28", "2027-09-15", "2027-10-27", "2027-11-17",
+    "2028-01-26",
+]
+
+
+def test_fomc_days_are_the_published_fed_dates_sorted_and_on_weekdays():
+    assert SL.FOMC_DAYS == PUBLISHED_DECISION_DAYS  # federalreserve.gov/monetarypolicy/fomccalendars.htm, page updated 2026-12-09
+    assert SL.FOMC_DAYS == sorted(set(SL.FOMC_DAYS))
+    for d in SL.FOMC_DAYS:
+        assert datetime.date.fromisoformat(d).weekday() in (1, 2)  # Tue/Wed decision days
+
+
+def test_next_fomc_and_exhausted_list_fail_safe():
+    days = SL.FOMC_DAYS
+    assert SL.next_fomc(days, "2027-03-17") == "2027-03-17"
+    assert SL.next_fomc(days, "2027-03-18") == "2027-04-28"  # old list ended here and crashed with StopIteration
+    assert SL.next_fomc(days, "2028-01-27") is None
+    nxt, problem = SL.fomc_status(days, "2028-02-01")
+    assert nxt is None and "exhausted" in problem and "2028-01-26" in problem
+    nxt, problem = SL.fomc_status(days, "2026-12-13")
+    assert nxt == "2027-01-27" and problem is None
+
+
+def test_shadow_daily_has_no_unguarded_next_over_the_fomc_list():
+    src = (_DIR / "shadow_daily.py").read_text()
+    assert "next(d for d in FOMC" not in src
+    assert "fomc_status" in src and "latest_by_key" in src and "log_trend" in src
+
+
+# ---------- finding 5: e4_fomc is in the repo and importable ----------
+def test_e4_fomc_module_is_in_repo_and_sits_beside_shadow_daily():
+    assert (_DIR / "e4_fomc.py").is_file() and (_DIR / "shadow_log.py").is_file()
+    text = (_DIR / "e4_fomc.py").read_text()
+    assert "POLYGON_API_KEY" in text and "environ[" in text  # key read from the environment only, no literal
+    # byte-identical to the running copy that was hash-reviewed on 2026-12-13
+    assert hashlib.sha256((_DIR / "e4_fomc.py").read_bytes()).hexdigest() == "f08e54227ea3fd523738c10d0c173cc681b8d052ab7feab0000f5ca736d1eca4"
+
+
+def _synth_e4(day, up=True, crash=False):
+    rows = []
+    for d in pd.bdate_range(end=pd.Timestamp(day), periods=15):
+        for k in range(0, 24 * 12):
+            t = d + pd.Timedelta(minutes=5 * k)
+            hm = t.hour * 60 + t.minute
+            base = 1000.0
+            if d < pd.Timestamp(day):
+                o = base; h = base + (20 if 570 <= hm < 960 else 1); low = base - (20 if 570 <= hm < 960 else 1); c = base
+            else:
+                o = base if hm <= 840 else (base + (10 if up else -10)); h = o + 1; low = o - 1; c = o
+                if crash and hm == 900:
+                    o = base + 10; low = base - 30; c = base - 25; h = o
+                if crash and hm > 900:
+                    o = c = base - 25; h = o + 1; low = o - 1
+            rows.append([t, o, h, low, c])
+    return pd.DataFrame(rows, columns=["t", "o", "h", "l", "c"])
+
+
+def _collect():
+    recs, notify, probs = [], [], []
+
+    def add(k, **kw):
+        recs.append(dict(key=k, **kw))
+        return True
+    return recs, notify, probs, add
+
+
+def test_e4_long_close_exit_stop_exit_and_short():
+    x = E.e4(_synth_e4("2026-10-28"), "MNQ", "2026-10-28")
+    assert (x["side"], x["atr"], x["fill"], x["exit_px"], x["net_after_costs"], x["why"]) == (1, 40, 1010.75, 1009.25, -5.96, "close_15:55")
+    x = E.e4(_synth_e4("2026-10-28", up=True, crash=True), "MNQ", "2026-10-28")
+    assert x["why"] == "stop@15:00" and x["exit_px"] == 990.0 and x["net_after_costs"] == -44.46
+    x = E.e4(_synth_e4("2026-10-28", up=False), "MES", "2026-10-28")
+    assert x["side"] == -1 and x["fill"] == 989.25
+
+
+def test_e4_run_day_paths():
+    recs, nt, pr, add = _collect(); called = []
+
+    def fake(r, d):
+        called.append(r)
+        return _synth_e4(d), "synthetic", []
+    E.run_day("2026-10-28", ["2026-10-28"], add, nt, pr, fetch=fake, now=datetime.datetime(2026, 10, 28, 17, 27))
+    assert sorted(r["key"] for r in recs) == sorted(f"E4_fomc_follow|{t}|{r}|2026-10-28" for t in ("entry", "exit") for r in E.ROOTS)
+    assert not pr and len(nt) == 3
+    recs, nt, pr, add = _collect(); called.clear()
+    E.run_day("2026-10-29", ["2026-10-28"], add, nt, pr, fetch=fake, now=datetime.datetime(2026, 10, 29, 17, 27))
+    assert len(recs) == 1 and recs[0]["reason"] == "not an FOMC day" and not called and not pr and not nt
+    recs, nt, pr, add = _collect()
+    E.run_day("2026-10-28", ["2026-10-28"], add, nt, pr, fetch=fake, now=datetime.datetime(2026, 10, 28, 15, 0))
+    assert not recs and len(pr) == 1
+    recs, nt, pr, add = _collect()
+    E.run_day("2026-10-28", ["2026-10-28"], add, nt, pr, fetch=lambda r, d: (None, None, ["a", "b"]), now=datetime.datetime(2026, 10, 28, 17, 0))
+    assert len(pr) == 3 and not recs
+    # exhausted FOMC list: every day is a clean non-FOMC skip, no exception
+    recs, nt, pr, add = _collect()
+    E.run_day("2028-02-01", SL.FOMC_DAYS, add, nt, pr, fetch=fake, now=datetime.datetime(2028, 2, 1, 17, 27))
+    assert len(recs) == 1 and recs[0]["type"] == "skip" and not pr
+
+
+def test_e4_front_contract():
+    assert E.front("2026-10-28") == "Z6" and E.front("2026-12-09") == "Z6" and E.front("2026-12-10") == "H7" and E.front("2027-03-17") == "M7"

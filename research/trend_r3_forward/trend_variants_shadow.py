@@ -64,8 +64,8 @@ ARMS = (ARM_CONTROL, ARM_VA, ARM_VB, ARM_VC)
 VARIANT_ARMS = (ARM_VA, ARM_VB, ARM_VC)
 
 FROZEN_HASHES = {
-    _HERE / "trend_shadow.py": "92a666eaa2b57e148f345ae9e0b7e6dbf3c58bb4fab48852960e3c79c3d37973",
-    _HERE / "shadow_daily.py": "b20d29f22a6701d1f9f27388ce431d4b6f36d62f68cd2059826aff15e265b737",
+    _HERE / "trend_shadow.py": "ce73ae609faa9bb0569513145a6a0b63a64bc2748318c7d6863d05dffd904a8a",
+    _HERE / "shadow_daily.py": "d85946fe8e316676d74f0b975dc70ab2f159890d11bb5fcd5b345997f4dab33a",
     _HERE / "FROZEN_RULES_R3.md": "5b00285c5d973c183a453092a3137b4a53229a20d2783d49ed5c1fb6b53332af",
     _HERE / "va_predict.py": "6afeac36129f887455c4b1bdf178754e7a3c79209693b82ffac10f6374264950",
     _HERE / "vc_predict.py": "a450da2bdb00e53f3ef40fb849192d48d204c7aff25af452ca212cae38df285f",

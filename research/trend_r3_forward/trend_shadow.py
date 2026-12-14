@@ -1,6 +1,11 @@
 # Shadow tracker for FROZEN_RULES_R3 (trend_daily_v1, sha256 5b00285c...). Logic copied from ../test_r3.py cont()/run()
 # unchanged, except: (1) no window end, (2) positions open at the shadow start are taken over at the shadow start open
 # (fresh shadow entry price, rule's own trailing-stop anchor kept), (3) only events on/after SHADOW_START are reported.
+# AFS-0861 (2026-12-13, Imani approved) changes to the frozen copy, no change to signal / ATR stop / costs:
+#  (a) cont() never rolls backward to an older expiry (FROZEN_RULES_R3 "roll forward only"): when the current contract has no bar and
+#      the only candidates are older, the day is skipped; (b) stale repeat bars (a contract's row identical in o/h/l/c/v to its own
+#      previous row) are dropped at load; (c) the completed-bar cutoff is the 17:00 ET session close, not the calendar date;
+#  (d) cont() takes an optional frame so tests can feed synthetic bars. Old sha256 92a666ea...37973.
 import pandas as pd,numpy as np,json,sys
 SPEC={'MNQ':(2,.25),'MES':(5,.25),'M2K':(5,.1),'MGC':(10,.1),'MCL':(100,.01)}
 MC='FGHJKMNQUVXZ'; COM=1.48
@@ -11,10 +16,23 @@ for X in (old,new): X['date']=pd.to_datetime(X.ts,unit='ns').dt.normalize()
 old=old[old.date<'2025-11-01']; new=new[new.date>='2025-11-01']
 D=pd.concat([old,new]).drop_duplicates(['tk','date'],keep='last')
 import datetime,zoneinfo
-RUN_DATE=pd.Timestamp(datetime.datetime.now(zoneinfo.ZoneInfo('America/New_York')).date())
-D=D[D.date<RUN_DATE]  # drop the session that opens tonight (incomplete)
-def cont(r):
-    g=D[D.root==r]; P=g.pivot_table(index='date',columns='tk',values=['o','h','l','c','v'])
+ET=zoneinfo.ZoneInfo('America/New_York'); SESSION_CLOSE_HOUR=17
+def drop_stale_repeats(df):
+    """Drop a contract's bar when o,h,l,c,v all equal that same contract's previous bar (a stale copy, e.g. MGCZ6 2026-12-04 repeats 12-03)."""
+    if not len(df): return df
+    df=df.reset_index(drop=True); s=df.sort_values(['tk','date']); same=(s[['o','h','l','c','v']]==s.groupby('tk')[['o','h','l','c','v']].shift()).all(axis=1)
+    return df[~same.reindex(df.index,fill_value=False)]
+def bar_cutoff(now=None):
+    """First bar label NOT yet complete. A daily bar labeled d is the session that opens d 18:00 ET and closes d+1 17:00 ET, so it is
+    complete only at or after 17:00 ET on d+1. Before 17:00 ET today the newest complete label is two days back (the one that closes today)."""
+    now=datetime.datetime.now(ET) if now is None else now.astimezone(ET)
+    today=pd.Timestamp(now.date())
+    return today if now.hour>=SESSION_CLOSE_HOUR else today-pd.Timedelta(days=1)
+def complete_bars(df,now=None): return df[df.date<bar_cutoff(now)]
+RUN_DATE=pd.Timestamp(datetime.datetime.now(ET).date())
+D=complete_bars(drop_stale_repeats(D))  # drop sessions that have not reached their 17:00 ET close
+def cont(r,frame=None):
+    g=(D if frame is None else frame); g=g[g.root==r]; P=g.pivot_table(index='date',columns='tk',values=['o','h','l','c','v'])
     dates=P.index; cur=None; rows=[]
     for i,dt in enumerate(dates):
         if i==0: continue
@@ -23,7 +41,8 @@ def cont(r):
         if not cand: continue
         best=cand[0]
         if cur is None or (order(best)>order(cur)): new_=best
-        else: new_=cur if cur in avail else best
+        elif cur in avail: new_=cur
+        else: continue  # only older contracts have a bar: never roll back, skip the day
         rolled = cur is not None and new_!=cur
         diff = (P['c'][new_].iloc[i-1]-P['c'][cur].iloc[i-1]) if rolled else 0.0
         if rolled and np.isnan(diff): diff=P['o'][new_].iloc[i]-P['c'][cur].iloc[i-1]
