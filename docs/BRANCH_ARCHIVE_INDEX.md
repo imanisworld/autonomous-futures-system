@@ -47,6 +47,55 @@ No branch deletion was performed by this consolidation. Any future branch deleti
 
 ---
 
+## 2026-12-16 cleanup (post-PR #1296)
+
+Main at audit: `9baed7fc6edd1898d2615d8bfcb55e43c0c019d2` (#1296). Operator
+approved by exact name: 12 remote branches and 8 local branches. Remote scope
+was limited to branches whose PR GitHub records as CLOSED unmerged, whose tip
+equalled the PR head, and whose changed files all exist on `main`. File
+contents still differ, so this does not claim that every edit landed. Each tag
+below was pushed and remote-verified (`ls-remote` peel == archived SHA) before
+its branch was deleted, and each deletion was a lease on that SHA. Commit
+history additionally remains in `refs/pull/N/head`.
+
+| Original branch | Archived SHA | Archive tag | Purpose | Disposition |
+|---|---|---|---|---|
+| `cursor/checkpoint-post-1146-0010` | `697168f0ac79c3d558f49992f4c83f95352ef701` | `archive/cursor-checkpoint-post-1146-0010-2026-12-16` | docs: checkpoint #1145/#1146 merge SHAs; Claude stack reconcile order (#1156) | CLOSED unmerged |
+| `cursor/docs-1137-hold-cleanup-ffce` | `375203c4f2c917d2d31e16108fbb653fb0ad1bb0` | `archive/cursor-docs-1137-hold-cleanup-ffce-2026-12-16` | docs: checkpoint #1137 HOLD DEPLOYMENT and hygiene cleanup (#1141) | CLOSED unmerged |
+| `cursor/futures-deploy-plan-grok-afs0165-dd85` | `6af1703e6a08b46f2ce3a5cec97d09b80940d531` | `archive/cursor-futures-deploy-plan-grok-afs0165-dd85-2026-12-16` | docs(futures): AFS-0165 plan sync lane (#1195) | CLOSED unmerged |
+| `cursor/session-closeout-docs-4d3f` | `3483b2d7f289b5d9a5608e4bf04f681e1d6c4773` | `archive/cursor-session-closeout-docs-4d3f-2026-12-16` | docs: session closeout for #1089/#1140/#1137 + hygiene (#1142) | CLOSED unmerged |
+| `docs/afs-source-closeout-and-evidence-plan-20261019` | `b392a1a0bc1435b4596bc27bb620e5279d419bb4` | `archive/docs-afs-source-closeout-and-evidence-plan-20261019-2026-12-16` | docs(audit): close out source state, PR queue, reporting and VPS evidence needs (#1237) | CLOSED unmerged |
+| `docs/agent-runtime-modernize-20261007` | `f7c45d847c38fd09104a8f27790467dac5e9138a` | `archive/docs-agent-runtime-modernize-20261007-2026-12-16` | docs: consolidate agent and runtime safety state (#1168) | CLOSED unmerged |
+| `docs/futures-1180-deploy-proof-hold-20261007` | `f762dc4f927a21ee2d87a2df7cfce889f1899dcb` | `archive/docs-futures-1180-deploy-proof-hold-20261007-2026-12-16` | docs: checkpoint #1180 merge and afs-deploy CI-proof HOLD (#1187) | CLOSED unmerged |
+| `docs/futures-handoff-cleanup-20261010` | `972712976f2089bd0bca7c9b62efe86dc2a2403f` | `archive/docs-futures-handoff-cleanup-20261010-2026-12-16` | docs(futures): refresh agent handoff and classify deferred cleanup safely (#1214) | CLOSED unmerged; local branch and worktree kept |
+| `docs/futures-shadow-evidence-20261007` | `5c6fd4356d4be1857107cb4b36997a37a4fe2b6f` | `archive/docs-futures-shadow-evidence-20261007-2026-12-16` | docs(futures): checkpoint shadow losses and collector warning (#1193) | CLOSED unmerged |
+| `docs/options-next-actions-post-1121-20261002` | `64460c54d9c16bc786e7d390fe4c5c60c70a9f8b` | `archive/docs-options-next-actions-post-1121-20261002-2026-12-16` | Docs: refresh options next actions after #1121 (#1125) | CLOSED unmerged |
+| `docs/research-integrity-unregistered-screen-20261018` | `f2882415cafb5037160bd46061475cfe0101c2df` | `archive/docs-research-integrity-unregistered-screen-20261018-2026-12-16` | docs(research): record unregistered options screen without promotion claims (#1227) | CLOSED unmerged |
+| `fix/six-micro-forward-paper-clean-20261010` | `05d987080b2096ced9503534cfcfbf62cd2e398f` | `archive/fix-six-micro-forward-paper-clean-20261010-2026-12-16` | fix(research): clean six-micro paper collector and append-only registration (#1219) | CLOSED unmerged |
+
+Local branches deleted without a tag (no remote branch existed at deletion):
+- `cursor/322-repro-gate-run-profile-4963` (`b3145e7`): #1267 MERGED, squashed
+  to `main` as `000f431`; tip == PR head, not itself an ancestor of `main`.
+- Tip reachable from `main`:
+  - `cursor/322-repro-structural-trial-4963` (`e8555fe`, #1269 MERGED)
+  - `cursor/322-run-authorized-replay-ledger` (`539b0ea`, #1270 MERGED)
+  - `docs/recut-runbook-v11` (`2cb19e0`, #1249 MERGED)
+  - `fix/health-2026-11-01` (`9aec589`, #1250 MERGED)
+  - `fix/six-micro-afs0258-checks-20261011` (`4f10d7d`, #1223 MERGED)
+  - `research/equity-index-daily-tsmom-forward-20261010` (`e510dc4`, #1218 MERGED)
+  - `worktree-wide-stop-two-setup-demo-lane` (`e147b0a`, no PR)
+
+Local worktrees removed: `afs-wt-1269`, `afs-runbook-v11`,
+`afs-wt-health-2026-11-01`.
+
+Kept, not deleted (78 remote branches remained, including `main`):
+- All 38 open-PR heads.
+- `release/*` (22): release/rollback provenance; the 2026-10-04 rule still
+  applies (archive tag first, plus a separate operator ruling).
+- 17 other closed-PR or no-PR branches, including those held by earlier rulings.
+
+---
+
 ## 2026-10-04 cleanup (post-PR #1130)
 
 Main at audit: `94136a5e8f5baa3414d327329e5f3aa329c578fa` (#1130 merged as
