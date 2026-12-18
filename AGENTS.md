@@ -127,6 +127,9 @@ Dated `docs/futures-current-status-*.md`, futures handoffs, and reconciliation n
 
 ## Output standard
 
+- **Be concise:** Lead with verdict, evidence/blockers, and next action. Avoid repeated context, long handoffs, broad searches, and redundant tool calls. Do not skip required safety proof to save usage.
+- **Usage-limit takeover:** Checkpoint **DONE / NOT DONE / BLOCKED / NEXT** with branch/PR/SHA and verification results. The next authorized agent verifies that checkpoint and resumes **NEXT** without repeating **DONE**. If saving is unavailable, return a short copy-ready handoff. No new execution authority.
+
 For substantial work, report:
 - what was verified,
 - what changed,
