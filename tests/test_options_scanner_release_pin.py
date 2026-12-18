@@ -81,6 +81,57 @@ def test_scanner_checks_integrity_before_local_scanner_imports():
     assert source.index(gate) < source.index("from .access_gate import")
 
 
+def _run_scanner_cli(root: Path, env_updates: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env.pop(FINGERPRINT_PIN_ENV, None)
+    env.pop(SCANNER_FINGERPRINT_PIN_ENV, None)
+    env.update(env_updates)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "ops.release_integrity",
+            "--repo-root",
+            str(root),
+            "--fingerprint-pin-env",
+            SCANNER_FINGERPRINT_PIN_ENV,
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_cli_scanner_pin_missing_wrong_and_correct_are_independent(tmp_path):
+    scanner_fp = _simple_release(tmp_path)
+    missing = _run_scanner_cli(tmp_path, {FINGERPRINT_PIN_ENV: scanner_fp})
+    missing_text = missing.stdout + missing.stderr
+    assert missing.returncode != 0
+    assert "UNPINNED" in missing_text
+    assert f"but {SCANNER_FINGERPRINT_PIN_ENV} is not set" in missing_text
+    assert "but EXPECTED_RELEASE_FINGERPRINT is not set" not in missing_text
+
+    wrong = _run_scanner_cli(
+        tmp_path,
+        {FINGERPRINT_PIN_ENV: scanner_fp, SCANNER_FINGERPRINT_PIN_ENV: "f" * 64},
+    )
+    wrong_text = wrong.stdout + wrong.stderr
+    assert wrong.returncode != 0
+    assert "does not match" in wrong_text
+    assert SCANNER_FINGERPRINT_PIN_ENV in wrong_text
+
+    correct = _run_scanner_cli(
+        tmp_path,
+        {FINGERPRINT_PIN_ENV: "0" * 64, SCANNER_FINGERPRINT_PIN_ENV: scanner_fp},
+    )
+    assert correct.returncode == 0, correct.stdout + correct.stderr
+    assert "release integrity: OK" in correct.stdout
+
+
 def test_scanner_import_fails_closed_without_independent_pin():
     root = Path(__file__).resolve().parents[1]
     env = os.environ.copy()

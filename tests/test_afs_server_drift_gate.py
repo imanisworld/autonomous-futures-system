@@ -1,7 +1,13 @@
+import hashlib
 import json
+import os
+import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+
+from ops.release_integrity import manifest_fingerprint
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "afs-server-drift-gate.sh"
 
@@ -226,9 +232,6 @@ def test_release_integrity_check_never_writes_bytecode_into_the_release():
     # 2026-10-02: the gate's own import of ops.release_integrity wrote
     # ops/__pycache__/release_integrity.cpython-314.pyc into the live release,
     # which every later integrity check (and the bot's startup gate) refuses.
-    import shutil
-    import sys
-
     repo = SCRIPT.parent.parent
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -277,8 +280,227 @@ def test_release_integrity_check_passes_durable_fingerprint_pin():
         assert "pin= " in result.stdout, result.stdout
 
 
+def test_scanner_integrity_uses_its_own_fingerprint_pin():
+    text = SCRIPT.read_text()
+    start = text.index("options_scanner_release_check()")
+    futures = text[text.index("release_integrity_check()"):start]
+    body = text[start:text.index("\ndiscord_hook()", start)]
+    assert "OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" in body
+    assert "--fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" in body
+    assert 'EXPECTED_RELEASE_FINGERPRINT="$expected_fp"' not in body
+    assert "EXPECTED_RELEASE_FINGERPRINT" in futures
+    assert "OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" not in futures
+
+
 def test_scanner_integrity_check_also_runs_without_bytecode():
     text = SCRIPT.read_text()
     calls = [line for line in text.splitlines() if "-m ops.release_integrity" in line]
     assert len(calls) == 2
     assert all(" -B -m ops.release_integrity" in line for line in calls)
+
+
+# 47ae01ac ops/release_integrity.py: argparse accepts only these three flags.
+_OLD_SCANNER_CHECKER = '''\
+"""Scanner release 47ae01ac checker. Flags: --repo-root, --manifest, --json."""
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+_log = os.environ.get("OLD_CHECKER_LOG")
+if _log:
+    Path(_log).parent.mkdir(parents=True, exist_ok=True)
+    Path(_log).write_text("argv=" + " ".join(sys.argv) + "\\n", encoding="utf-8")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo-root", default=None)
+    parser.add_argument("--manifest", default=None)
+    parser.add_argument("--json", action="store_true")
+    parser.parse_args()
+    print("release integrity: OK — old scanner checker")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _write_old_scanner_release(scanner: Path) -> str:
+    """Build a stub scanner tree whose checker rejects --fingerprint-pin-env."""
+    ops = scanner / "ops"
+    ops.mkdir(parents=True)
+    (ops / "__init__.py").write_text("", encoding="utf-8")
+    checker = ops / "release_integrity.py"
+    checker.write_text(_OLD_SCANNER_CHECKER, encoding="utf-8")
+    venv_bin = scanner / ".venv" / "bin"
+    venv_bin.mkdir(parents=True)
+    scanner_python = venv_bin / "python"
+    scanner_python.write_text(
+        "#!/bin/bash\n"
+        'printf \'%s\\n\' "$*" >> "${SCANNER_PYTHON_LOG:?}"\n'
+        "exit 99\n",
+        encoding="utf-8",
+    )
+    scanner_python.chmod(0o755)
+    commit = "47ae01ac" + "0" * 32
+    manifest = {
+        "repo": {"branch": "main", "commit": commit},
+        "source_files": {
+            "ops/__init__.py": _sha256(ops / "__init__.py"),
+            "ops/release_integrity.py": _sha256(checker),
+        },
+    }
+    manifest["fingerprint_sha256"] = manifest_fingerprint(manifest)
+    (scanner / "release_manifest.json").write_text(
+        json.dumps(manifest), encoding="utf-8"
+    )
+    return manifest["fingerprint_sha256"]
+
+
+def _run_old_scanner_checker(scanner: Path, *extra: str) -> subprocess.CompletedProcess[str]:
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(scanner)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["OLD_CHECKER_LOG"] = str(scanner.parent / "direct-old-checker.log")
+    env.pop("EXPECTED_RELEASE_FINGERPRINT", None)
+    env.pop("OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT", None)
+    return subprocess.run(
+        [sys.executable, "-B", "-m", "ops.release_integrity", "--repo-root", str(scanner), *extra],
+        cwd=scanner,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _scanner_gate_body(root: Path, scanner: Path, *, python_log: Path, old_log: Path) -> str:
+    wrapper = root / "futures-python.sh"
+    wrapper.write_text(
+        "#!/bin/bash\n"
+        "{\n"
+        '  printf \'cwd=%s\\n\' "$PWD"\n'
+        '  printf \'PYTHONPATH=%s\\n\' "$PYTHONPATH"\n'
+        '  printf \'pin=%s\\n\' "${OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT-<unset>}"\n'
+        '  printf \'args=%s\\n\' "$*"\n'
+        '} >> "$PYTHON_LOG"\n'
+        'exec "$REAL_PYTHON" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    return f"""
+export SCANNER_ROOT="{scanner}"
+export EXPECTED_RELEASE_FINGERPRINT=fp123
+export OLD_CHECKER_LOG="{old_log}"
+export PYTHON_LOG="{python_log}"
+export REAL_PYTHON="{sys.executable}"
+export SCANNER_PYTHON_LOG="{root / "scanner-python.log"}"
+PYTHON="{wrapper}"
+systemctl() {{
+  case "$1" in
+    is-active) return 0 ;;
+    show)
+      case "$4" in
+        MainPID) printf '%s\\n' 4242 ;;
+        WorkingDirectory) printf '%s\\n' "$SCANNER_ROOT" ;;
+      esac
+      ;;
+  esac
+}}
+readlink() {{
+  if [[ "$1" == "-f" && "$2" == /proc/4242/cwd ]]; then
+    printf '%s\\n' "$SCANNER_ROOT"
+    return 0
+  fi
+  command readlink "$@"
+}}
+cd "$SCANNER_ROOT"
+options_scanner_release_check
+"""
+
+
+def test_old_scanner_tree_is_checked_by_the_futures_checker():
+    """Execute the gate against a 47ae01ac-style checker, not a text grep.
+
+    That checker exits 2 on --fingerprint-pin-env. The gate must run the
+    futures tree's checker with --repo-root set to the scanner release.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        root, live, shared = _fixture(tmp)
+        scanner = root / "scanner"
+        fingerprint = _write_old_scanner_release(scanner)
+        (live / "ops").mkdir()
+        repo = SCRIPT.parent.parent
+        shutil.copy(repo / "ops" / "__init__.py", live / "ops" / "__init__.py")
+        shutil.copy(repo / "ops" / "release_integrity.py", live / "ops" / "release_integrity.py")
+
+        rejected = _run_old_scanner_checker(
+            scanner, "--fingerprint-pin-env", "OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT"
+        )
+        rejected_text = rejected.stdout + rejected.stderr
+        assert rejected.returncode == 2, rejected_text
+        assert "unrecognized arguments" in rejected_text
+        assert "--fingerprint-pin-env" in rejected_text
+
+        accepted = _run_old_scanner_checker(scanner)
+        assert accepted.returncode == 0, accepted.stdout + accepted.stderr
+        assert "old scanner checker" in accepted.stdout
+
+        unpinned_log = root / "python-unpinned.log"
+        unpinned_old = root / "old-unpinned.log"
+        unpinned = _run_sourced(
+            root, live, shared,
+            _scanner_gate_body(root, scanner, python_log=unpinned_log, old_log=unpinned_old),
+        )
+        unpinned_text = unpinned.stdout + unpinned.stderr
+        assert unpinned.returncode != 0, unpinned_text
+        assert "UNPINNED" in unpinned_text
+        assert "OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" in unpinned_text
+        assert "unrecognized arguments" not in unpinned_text
+        assert "EXPECTED_RELEASE_FINGERPRINT does not match" not in unpinned_text
+        assert not unpinned_old.exists()
+        assert not (root / "scanner-python.log").exists()
+        unpinned_cmd = unpinned_log.read_text(encoding="utf-8")
+        assert f"cwd={live}" in unpinned_cmd
+        assert f"PYTHONPATH={live}" in unpinned_cmd
+        assert "pin=\n" in unpinned_cmd or unpinned_cmd.endswith("pin=")
+        assert f"--repo-root {scanner}" in unpinned_cmd
+        assert "--fingerprint-pin-env OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT" in unpinned_cmd
+        assert "-B -m ops.release_integrity" in unpinned_cmd
+
+        (shared / ".env").write_text(
+            "EXPECTED_LIVE_COMMIT=abc123\n"
+            "EXPECTED_RELEASE_FINGERPRINT=fp123\n"
+            f"OPTIONS_SCANNER_EXPECTED_RELEASE_FINGERPRINT={fingerprint}\n",
+            encoding="utf-8",
+        )
+        pinned_log = root / "python-pinned.log"
+        pinned_old = root / "old-pinned.log"
+        pinned = _run_sourced(
+            root, live, shared,
+            _scanner_gate_body(root, scanner, python_log=pinned_log, old_log=pinned_old),
+        )
+        pinned_text = pinned.stdout + pinned.stderr
+        assert pinned.returncode == 0, pinned_text
+        assert "OK options-scanner release-integrity: 47ae01ac0000" in pinned_text
+        assert "UNPINNED" not in pinned_text
+        assert "unrecognized arguments" not in pinned_text
+        assert not pinned_old.exists()
+        assert not (root / "scanner-python.log").exists()
+        pinned_cmd = pinned_log.read_text(encoding="utf-8")
+        assert f"cwd={live}" in pinned_cmd
+        assert f"PYTHONPATH={live}" in pinned_cmd
+        assert f"pin={fingerprint}" in pinned_cmd
+        assert f"--repo-root {scanner}" in pinned_cmd
+        assert "ALARM" not in pinned_text
+        assert not list(scanner.rglob("__pycache__"))
+        assert not list(live.rglob("__pycache__"))
