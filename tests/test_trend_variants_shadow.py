@@ -5,6 +5,10 @@ No network, no broker, and no MNQ bars dated 2026-06-29 or later.
 from __future__ import annotations
 
 import hashlib
+import os
+import subprocess
+import sys
+import textwrap
 from pathlib import Path
 
 import numpy as np
@@ -12,6 +16,9 @@ import pandas as pd
 import pytest
 
 from research.trend_r3_forward import trend_variants_shadow as mod
+
+mod.enable_missing_csv_shim_for_tests()
+mod.load_frozen_trend_shadow()
 
 EXPECTED_HASHES = {
     "trend_shadow.py": "92a666eaa2b57e148f345ae9e0b7e6dbf3c58bb4fab48852960e3c79c3d37973",
@@ -101,6 +108,7 @@ def test_frozen_hashes():
         path = _FROZEN_DIR / name
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
     assert mod.verify_frozen_hashes() is None
+    assert tuple(mod.trend_shadow.SPEC) == mod._DISCOVERY_ROOTS
     for path, digest in mod.FROZEN_HASHES.items():
         assert path.name in EXPECTED_HASHES
         assert digest == EXPECTED_HASHES[path.name]
@@ -396,6 +404,13 @@ def test_kill_stops_on_synthetic_losses_do_not_stop_control():
     assert week_reason == "weeks_52"
     assert week_day == horizon
 
+    off_bar_exit = start + pd.Timedelta(days=1)
+    assert mod.scan_kills(
+        {"MNQ": [{"date": start, "mark": 0.0}, {"date": start + pd.Timedelta(days=3), "mark": 0.0}]},
+        {"MNQ": [{"exit": off_bar_exit, "net": -10_400.01, "entry": start}]},
+        start,
+    ) == (None, None)
+
     series_start = "2026-10-13"
     n = 140
     close = np.full(n, 200.0)
@@ -510,3 +525,466 @@ def test_vc_never_loosens_and_giveback_timing_gap_and_flat_until_flip():
     assert follow
     assert follow[0]["side"] == -1
     assert not any(event["side"] == 1 for event in follow)
+
+
+_REPO = Path(__file__).resolve().parents[1]
+_SESSION_WEEKDAYS = (6, 0, 1, 2, 3)
+_DISCOVERY_ROOTS = ("MNQ", "MES", "M2K", "MGC", "MCL")
+
+
+def _session_labels(start, end):
+    day = pd.Timestamp(start)
+    last = pd.Timestamp(end)
+    labels = []
+    while day <= last:
+        if day.weekday() in _SESSION_WEEKDAYS:
+            labels.append(day)
+        day += pd.Timedelta(days=1)
+    return labels
+
+
+def _csv_text(rows):
+    lines = ["ts,tk,root,o,h,l,c,v"]
+    for row in rows:
+        close = "" if row["c"] is None else row["c"]
+        lines.append(
+            f"{row['ts']},{row['tk']},{row['root']},{row['o']},{row['h']},{row['l']},{close},{row['v']}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _price_rows(root, sessions, *, close=100.0, null_close=False):
+    rows = []
+    for day in sessions:
+        rows.append(
+            {
+                "ts": int(pd.Timestamp(day).value),
+                "tk": f"{root}Z5",
+                "root": root,
+                "o": close,
+                "h": close + 1.0,
+                "l": close - 1.0,
+                "c": None if null_close and root == "MNQ" and day == sessions[-1] else close,
+                "v": 10,
+            }
+        )
+    return rows
+
+
+def _write_discovery(tmp_path, run_date="2025-11-06", **defect):
+    """Historical seam plus a short forward curve. One defect can be injected."""
+    work = tmp_path / "forward"
+    (work / "data").mkdir(parents=True)
+    run_ts = pd.Timestamp(run_date)
+    historical_days = _session_labels("2025-10-30", "2025-10-30")
+    forward_days = _session_labels("2025-11-02", run_ts - pd.Timedelta(days=1))
+    if defect.get("stale"):
+        forward_days = forward_days[:-1]
+    if defect.get("hole"):
+        forward_days = [day for day in forward_days if day != pd.Timestamp("2025-11-04")]
+    historical_rows = []
+    forward_rows = []
+    for root in _DISCOVERY_ROOTS:
+        historical_rows.extend(_price_rows(root, historical_days))
+        days = list(forward_days)
+        if defect.get("diverge") and root == "MNQ" and days:
+            days = days[:-1]
+        forward_rows.extend(_price_rows(root, days, null_close=defect.get("null_close", False)))
+    if defect.get("historical_after_seam"):
+        historical_rows.extend(_price_rows("MNQ", [pd.Timestamp("2025-11-02")], close=111.0))
+    if defect.get("duplicate") and forward_rows:
+        forward_rows.append(dict(forward_rows[0], c=999.0))
+    (tmp_path / "daily_r3.csv").write_text(_csv_text(historical_rows))
+    if not defect.get("omit_forward"):
+        (work / "data" / "daily_shadow.csv").write_text(_csv_text(forward_rows))
+    return work
+
+
+def _expect_no_data(capsys, work, monkeypatch, run_date, token):
+    monkeypatch.chdir(work)
+    with pytest.raises(SystemExit) as exc:
+        mod.build_frames(run_date=run_date)
+    assert exc.value.code == 1
+    assert token in capsys.readouterr().out
+
+
+def test_missing_csv_shim_is_inactive_outside_tests(tmp_path):
+    script = textwrap.dedent(
+        """
+        from research.trend_r3_forward import trend_variants_shadow as mod
+        try:
+            mod.load_frozen_trend_shadow()
+        except FileNotFoundError:
+            print("MISSING_CSV_UNSHIMMED")
+        else:
+            print("LOADED")
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(_REPO)
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert "MISSING_CSV_UNSHIMMED" in proc.stdout
+    assert "LOADED" not in proc.stdout
+
+
+def test_missing_forward_csv_when_only_historical_exists(tmp_path, monkeypatch, capsys):
+    work = _write_discovery(tmp_path, omit_forward=True)
+    assert (tmp_path / "daily_r3.csv").is_file()
+    assert not (work / "data" / "daily_shadow.csv").exists()
+    _expect_no_data(capsys, work, monkeypatch, "2025-11-06", "MISSING_FORWARD")
+
+
+def test_forward_discovery_rejects_stale_without_a_freshness_gap(tmp_path, monkeypatch, capsys):
+    work = _write_discovery(tmp_path, stale=True)
+    _expect_no_data(capsys, work, monkeypatch, "2025-11-06", "STALE")
+
+
+def test_forward_discovery_rejects_inconsistent_roots(tmp_path, monkeypatch, capsys):
+    work = _write_discovery(tmp_path, diverge=True)
+    _expect_no_data(capsys, work, monkeypatch, "2025-11-06", "STALE")
+
+
+def test_forward_discovery_rejects_incomplete_sessions(tmp_path, monkeypatch, capsys):
+    work = _write_discovery(tmp_path, hole=True)
+    _expect_no_data(capsys, work, monkeypatch, "2025-11-06", "INCOMPLETE")
+
+
+def test_forward_discovery_rejects_null_and_duplicate_and_seam_rows(tmp_path, monkeypatch, capsys):
+    _expect_no_data(
+        capsys,
+        _write_discovery(tmp_path / "null", null_close=True),
+        monkeypatch,
+        "2025-11-06",
+        "INCOMPLETE",
+    )
+    _expect_no_data(
+        capsys,
+        _write_discovery(tmp_path / "dup", duplicate=True),
+        monkeypatch,
+        "2025-11-06",
+        "INCONSISTENT",
+    )
+    work = _write_discovery(tmp_path / "seam", historical_after_seam=True)
+    monkeypatch.chdir(work)
+    frames = mod.build_frames(run_date="2025-11-06")
+    assert set(frames) == set(_DISCOVERY_ROOTS)
+
+
+def test_equity_unopened_labels_match_the_discovery_holiday_gaps():
+    expected = [
+        "2025-11-27",
+        "2025-12-24",
+        "2025-12-31",
+        "2026-01-19",
+        "2026-02-16",
+        "2026-04-02",
+        "2026-05-25",
+        "2026-06-21",
+        "2026-07-05",
+        "2026-09-07",
+    ]
+    got = []
+    day = pd.Timestamp("2025-11-02")
+    end = pd.Timestamp("2026-11-09")
+    while day <= end:
+        if day.weekday() in _SESSION_WEEKDAYS and mod._session_unopened("MNQ", day):
+            got.append(str(day.date()))
+        day += pd.Timedelta(days=1)
+    assert got == expected
+    assert not mod._session_unopened("MGC", pd.Timestamp("2026-01-19"))
+    assert not mod._session_unopened("MCL", pd.Timestamp("2026-06-21"))
+    assert mod._session_unopened("MGC", pd.Timestamp("2025-11-27"))
+    assert mod._session_unopened("MCL", pd.Timestamp("2026-05-25"))
+
+
+def test_forward_discovery_allows_holiday_gaps_per_root(tmp_path):
+    for run_date in ("2025-11-28", "2025-12-01", "2026-01-05", "2026-11-10"):
+        run_ts = pd.Timestamp(run_date)
+        sessions = _session_labels("2025-11-02", run_ts - pd.Timedelta(days=1))
+        historical_rows = []
+        forward_rows = []
+        for root in _DISCOVERY_ROOTS:
+            historical_rows.extend(_price_rows(root, [pd.Timestamp("2025-10-30")]))
+            historical_rows.extend(_price_rows(root, [pd.Timestamp("2025-11-03")], close=111.0))
+            kept = [day for day in sessions if not mod._session_unopened(root, day)]
+            forward_rows.extend(_price_rows(root, kept))
+        work = tmp_path / run_date / "forward"
+        (work / "data").mkdir(parents=True)
+        historical = tmp_path / run_date / "daily_r3.csv"
+        forward = work / "data" / "daily_shadow.csv"
+        historical.write_text(_csv_text(historical_rows))
+        forward.write_text(_csv_text(forward_rows))
+        assert mod.validate_forward_discovery(historical, forward, run_date) is None
+
+
+def test_forward_discovery_still_rejects_a_regular_session_hole(tmp_path):
+    sessions = [
+        day
+        for day in _session_labels("2025-11-02", "2025-11-05")
+        if day != pd.Timestamp("2025-11-04")
+    ]
+    historical_rows = []
+    forward_rows = []
+    for root in _DISCOVERY_ROOTS:
+        historical_rows.extend(_price_rows(root, [pd.Timestamp("2025-10-30")]))
+        forward_rows.extend(_price_rows(root, sessions))
+    work = tmp_path / "forward"
+    (work / "data").mkdir(parents=True)
+    historical = tmp_path / "daily_r3.csv"
+    forward = work / "data" / "daily_shadow.csv"
+    historical.write_text(_csv_text(historical_rows))
+    forward.write_text(_csv_text(forward_rows))
+    with pytest.raises(mod.DiscoveryError) as exc:
+        mod.validate_forward_discovery(historical, forward, "2025-11-06")
+    assert exc.value.reason.startswith("INCOMPLETE")
+
+
+def test_fresh_complete_forward_discovery_builds_frames(tmp_path, monkeypatch):
+    work = _write_discovery(tmp_path)
+    monkeypatch.chdir(work)
+    frames = mod.build_frames(run_date="2025-11-06")
+    assert set(frames) == set(_DISCOVERY_ROOTS)
+    assert all(len(series) > 0 for series in frames.values())
+
+
+def test_killed_arm_drops_post_kill_state_and_reconciles_mark():
+    series_start = "2026-10-13"
+    n = 140
+    close = np.full(n, 200.0)
+    close[100:120] = 220.0
+    close[120:] = 160.0
+    open_ = np.r_[close[0], close[:-1]].copy()
+    low = np.minimum(open_, close) - 2.0
+    high = np.maximum(open_, close) + 2.0
+    frame = _frame(close, start=series_start, low=low, high=high, open_=open_)
+    arm = mod.run_arm(frame, "MNQ", mod.ARM_CONTROL, start=_date(series_start, 99))
+    kill = pd.Timestamp("2027-01-22")
+    kill_bar = [bar for bar in arm["bars"] if pd.Timestamp(bar["date"]) == kill][-1]
+    truncated = mod._truncate(arm, kill)
+    assert truncated["state"]["pos"] == 1
+    assert truncated["state"]["last_bar"] == "2027-01-22"
+    assert truncated["state"]["close_raw"] == pytest.approx(220.0)
+    assert truncated["state"]["signal_today"] == 1
+    assert truncated["state"]["entry"] == "2027-01-22"
+    assert truncated["state"]["entry_raw"] == pytest.approx(arm["events"][0]["entry_raw"])
+    assert truncated["state"]["tk"] == "MNQZ6"
+    assert truncated["state"]["pending_next_open"] is None
+    assert truncated["trades"] == []
+    assert all(pd.Timestamp(event["date"]) <= kill for event in truncated["events"])
+    mark = round(float(kill_bar["mark"]), 2)
+    assert truncated["state"]["mark_net"] == pytest.approx(mark)
+    assert sum(trade["net"] for trade in truncated["trades"]) + truncated["state"]["mark_net"] == pytest.approx(mark)
+    assert all(pd.Timestamp(trade["exit"]) > kill for trade in arm["trades"])
+
+    exit_day = pd.Timestamp("2027-02-10")
+    flat = mod._truncate(arm, exit_day)
+    assert flat["state"]["pos"] == 0
+    assert "entry" not in flat["state"]
+    assert "entry_raw" not in flat["state"]
+    assert flat["state"]["pending_next_open"] is None
+    assert flat["state"]["close_raw"] == pytest.approx(float(frame.loc[exit_day, "rc"]))
+    assert flat["state"].get("mark_net") in (None, 0, 0.0)
+    assert len(flat["trades"]) == 1
+    assert flat["trades"][0]["exit"] == "2027-02-10"
+    assert flat["trades"][0]["net"] == arm["trades"][0]["net"]
+    equity = sum(trade["net"] for trade in flat["trades"]) + float(flat["state"].get("mark_net") or 0.0)
+    assert equity == pytest.approx(arm["trades"][0]["net"])
+    assert not any(pd.Timestamp(trade["exit"]) > exit_day for trade in flat["trades"])
+
+    kept = {
+        "date": pd.Timestamp("2026-11-06"),
+        "pos": 1,
+        "mark": -25.0,
+        "stopped_sig": 0,
+        "entry": "2026-11-02",
+        "entry_raw": 101.0,
+        "entry_tk": "MNQZ6",
+        "tk": "MNQZ6",
+        "close_raw": 100.0,
+        "signal_today": 1,
+    }
+    later = dict(
+        kept,
+        date=pd.Timestamp("2026-11-12"),
+        pos=-1,
+        mark=-5.0,
+        entry="2026-11-12",
+        entry_raw=90.0,
+        entry_tk="MNQH7",
+        tk="MNQH7",
+        close_raw=80.0,
+        signal_today=-1,
+    )
+    crafted = {
+        "trades": [{"entry": "2026-11-02", "exit": "2026-11-20", "net": -40.0, "side": 1}],
+        "events": [
+            {"kind": "entry", "date": pd.Timestamp("2026-11-02"), "side": 1},
+            {"kind": "entry", "date": pd.Timestamp("2026-11-12"), "side": -1},
+        ],
+        "bars": [kept, later],
+        "stops": [{"date": pd.Timestamp("2026-11-12"), "stop": 1.0}],
+        "state": {
+            "root": "MNQ",
+            "last_bar": "2026-11-12",
+            "tk": "MNQH7",
+            "close_raw": 80.0,
+            "signal_today": -1,
+            "pos": -1,
+            "stopped_sig": 0,
+            "pending_next_open": "enter +1",
+            "entry": "2026-11-12",
+            "entry_raw": 90.0,
+            "entry_tk": "MNQH7",
+            "mark_net": -5.0,
+        },
+    }
+    killed = mod._truncate(crafted, "2026-11-06")
+    assert killed["state"]["pending_next_open"] is None
+    assert killed["state"]["signal_today"] == 1
+    assert killed["state"]["close_raw"] == pytest.approx(100.0)
+    assert killed["state"]["tk"] == "MNQZ6"
+    assert killed["state"]["entry"] == "2026-11-02"
+    assert killed["state"]["entry_raw"] == pytest.approx(101.0)
+    assert killed["state"]["mark_net"] == pytest.approx(-25.0)
+    assert killed["trades"] == []
+    assert [pd.Timestamp(event["date"]).date() for event in killed["events"]] == [pd.Timestamp("2026-11-02").date()]
+    assert killed["stops"] == []
+    assert killed["killed"] is True
+
+
+def test_activation_documentation_and_first_eligible_entry(tmp_path, monkeypatch, capsys):
+    assert mod.VARIANTS_START is None
+    source = Path(mod.__file__).read_text()
+    assert "first eligible entry is the following open" in source
+    assert "VARIANTS_START = None" in source
+    monkeypatch.chdir(tmp_path)
+    assert mod.main() == 0
+    assert "NOT_ACTIVATED" in capsys.readouterr().out
+    start = "2026-10-13"
+    signs = [None] * 100 + [1] * 8
+    frame = _frame(_closes_for_signs(signs, step=10.0), start=start, half=1.0)
+    anchor = _date(start, 100)
+    result = mod.run_arm(frame, "MNQ", mod.ARM_CONTROL, start=anchor)
+    entries = [event for event in result["events"] if event["kind"] == "entry"]
+    assert entries
+    assert pd.Timestamp(entries[0]["date"]) == _date(start, 102)
+    assert all(pd.Timestamp(event["date"]) > anchor for event in result["events"] if event["kind"] == "entry")
+
+
+def test_malformed_jsonl_does_not_duplicate_evidence(tmp_path):
+    path = tmp_path / "shadow_variants_log.jsonl"
+    path.write_text("{not-json\n")
+    before = path.read_bytes()
+    record = {"key": "V-A|entry|MNQ|2026-11-06", "rule": "V-A", "type": "entry"}
+    with pytest.raises(ValueError, match="malformed JSONL"):
+        mod.append_log(path, [record])
+    assert path.read_bytes() == before
+
+    line = '{"key": "V-A|entry|MNQ|2026-11-06", "rule": "V-A"}\n'
+    path.write_text(line + line)
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="duplicate evidence"):
+        mod.append_log(path, [{"key": "V-B|entry|MNQ|2026-11-07", "rule": "V-B"}])
+    assert path.read_bytes() == before
+
+
+def _contract_order(tk):
+    month_codes = "FGHJKMNQUVXZ"
+    return (int(tk[-1]), month_codes.index(tk[-2]))
+
+
+def _select_contracts(rows, *, same_day_availability):
+    frame = pd.DataFrame(rows)
+    pivot = frame.pivot_table(index="date", columns="tk", values=["o", "h", "l", "c", "v"])
+    current = None
+    chosen = []
+    for i, label in enumerate(pivot.index):
+        if i == 0:
+            continue
+        volume = pivot["v"].iloc[i - 1].dropna()
+        avail_at = i if same_day_availability else i - 1
+        available = pivot["c"].iloc[avail_at].dropna().index
+        candidates = [tk for tk in volume.sort_values(ascending=False).index if tk in available]
+        if not candidates:
+            chosen.append({"date": label, "selected": None, "open": None, "rolled": False})
+            continue
+        best = candidates[0]
+        if current is None or _contract_order(best) > _contract_order(current):
+            new = best
+        else:
+            new = current if current in available else best
+        rolled = current is not None and new != current
+        open_px = pivot["o"][new].iloc[i] if new in pivot["o"].columns else np.nan
+        chosen.append(
+            {
+                "date": label,
+                "selected": new,
+                "open": None if pd.isna(open_px) else float(open_px),
+                "rolled": rolled,
+            }
+        )
+        current = new
+    return chosen
+
+
+def _lookahead_rows():
+    # Outside the R3 holdout window (2026-01-01..2026-06-26) and before the MNQ seal.
+    panels = {
+        "2024-03-04": [("MNQH6", 100.0, 100), ("MNQM6", 200.0, 40)],
+        "2024-03-05": [("MNQH6", 101.0, 100), ("MNQM6", 201.0, 40)],
+        "2024-03-06": [("MNQH6", 102.0, 80), ("MNQM6", 202.0, 50)],
+        "2024-03-07": [("MNQM6", 210.0, 90)],
+        "2024-03-08": [("MNQH6", 103.0, 10), ("MNQM6", 211.0, 70)],
+        "2024-04-01": [("MNQH6", 100.0, 20), ("MNQM6", 300.0, 100)],
+        "2024-04-02": [("MNQH6", 101.0, 20), ("MNQM6", 301.0, 100)],
+        "2024-04-03": [("MNQH6", 110.0, 25)],
+    }
+    rows = []
+    for label, items in panels.items():
+        for tk, price, volume in items:
+            rows.append(
+                {
+                    "date": pd.Timestamp(label),
+                    "tk": tk,
+                    "o": price,
+                    "h": price + 1.0,
+                    "l": price - 1.0,
+                    "c": price,
+                    "v": volume,
+                }
+            )
+    return rows
+
+
+def test_same_day_contract_availability_lookahead_is_quantified():
+    frozen = (_FROZEN_DIR / "trend_shadow.py").read_text().splitlines()
+    assert frozen[20] == "        pv=P['v'].iloc[i-1].dropna(); avail=P['c'].iloc[i].dropna().index"
+    assert "92a666eaa2b57e148f345ae9e0b7e6dbf3c58bb4fab48852960e3c79c3d37973" in EXPECTED_HASHES["trend_shadow.py"]
+    rows = _lookahead_rows()
+    march = [row for row in rows if row["date"] < pd.Timestamp("2024-04-01")]
+    april = [row for row in rows if row["date"] >= pd.Timestamp("2024-04-01")]
+    same = _select_contracts(march, same_day_availability=True) + _select_contracts(april, same_day_availability=True)
+    prior = _select_contracts(march, same_day_availability=False) + _select_contracts(april, same_day_availability=False)
+    assert len(same) == 6
+    changed = [
+        (left, right)
+        for left, right in zip(same, prior)
+        if left["selected"] != right["selected"] or left["open"] != right["open"]
+    ]
+    assert len(changed) == 2
+    assert [(row["date"].date(), row["selected"], row["open"]) for row, _prior in changed] == [
+        (pd.Timestamp("2024-03-07").date(), "MNQM6", 210.0),
+        (pd.Timestamp("2024-04-03").date(), "MNQH6", 110.0),
+    ]
+    assert [prior_row["open"] for _same, prior_row in changed] == [None, None]
+    assert all(row["rolled"] for row, _prior in changed)
+    assert all(not prior_row["rolled"] for _same, prior_row in changed)
+    unchanged = 6 - len(changed)
+    assert unchanged == 4

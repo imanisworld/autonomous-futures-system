@@ -1,5 +1,24 @@
 # Agent Work State
 
+## START HERE — 2026-12-07 AFS-0815 Trend R3 evidence integrity
+
+Source only. Do not merge, deploy, restart, score holdout, or activate Trend R3. `VARIANTS_START` stays None.
+
+| Item | State |
+|---|---|
+| **Branch** | `cursor/trend-r3-evidence-integrity-45e4` |
+| **Base** | `a84d433651fd64a64918354a9038b5f6a96c6fba` |
+| **Scope** | `research/trend_r3_forward/trend_variants_shadow.py` and `tests/test_trend_variants_shadow.py`. The five frozen R3 files are unchanged. No strategy parameter, threshold, cap, hash, or activation change. |
+| **Shim** | Missing `daily_r3.csv` / `daily_shadow.csv` become empty frames only after `enable_missing_csv_shim_for_tests()`. Import and `build_frames()` do not enable it. |
+| **Forward data** | Missing, stale, inconsistent, or incomplete forward discovery exits 1 with `NO_DATA`. The 2025-11-01 seam is a filter, same as the frozen loader. Each root uses its own session calendar. Exchange sessions that do not open may be absent. A regular session may not. Historical-only data is `MISSING_FORWARD`. |
+| **Kill books** | `_truncate` rebuilds state from the kill-day bar. A killed arm does not keep a later signal, entry, price, or pending action, and it does not invent a fill. `scan_kills` counts a closed trade only when its exit date is a bar label. That count was not changed: an off-bar exit is not part of the false `NO_DATA` fix. |
+| **Activation** | Still blocked. `main()` prints `NOT_ACTIVATED` and writes nothing. A future start date would be the last ineligible session. The first eligible entry is the open after the first signal bar strictly after that date. |
+| **Lookahead** | Frozen `trend_shadow.py` lines 21–22 were not edited and holdout was not scored. Synthetic impact is in the PR. Real discovery CSVs are not in this repo, so the market frequency is UNVERIFIED. |
+| **JSONL** | A malformed line or a key stored twice raises `ValueError` and appends nothing. |
+| **Tests** | After merging current `main` so the PR can run CI: `.venv/bin/python -m pytest -q` (Python 3.13.15): 9476 passed, 8 skipped, 0 failed. `tests/test_trend_variants_shadow.py`: 28 passed. Pandas emits a NumPy timedelta deprecation while session dates are walked. The other warnings are the existing Starlette and push-relay deprecations. |
+| **Review fail** | The first validator rejected the real discovery files: historical rows on or after the seam, holiday gaps, and roots that do not share one date set. Those are now filtered or checked per root. `VARIANTS_START` stays None. Frozen files were not edited. |
+| **NEXT** | Independent re-review of the new exact PR head against the real discovery files. Do not merge, deploy, or set `VARIANTS_START`. The prior review does not carry over. Real CSV frequency of the frozen contract-selection difference remains UNVERIFIED. |
+
 ## Batch 5 — 2026-12-07 options bar pipeline
 
 Options lane only. No merge, deploy, restart, `.env`, credential, trading-state, or execution-authority change. Base `main` `a84d433651fd64a64918354a9038b5f6a96c6fba`. Independent review is still required. Do not merge from this note.
